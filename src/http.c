@@ -16,6 +16,8 @@
 #define CONN_READ_CHUNK 4096
 #define EXTRA_WAITING 8
 
+
+
 enum { CONN_FREE = 0, CONN_WAITING, CONN_ACTIVE, CONN_CLOSING };
 
 typedef struct conn conn_t;
@@ -58,6 +60,11 @@ struct conn {
   jbuf_t out;                 /* the answer, from the arena */
   conn_t *next;
 };
+
+size_t http_pool_bytes(const app_t *app) {
+  int slots = app->cfg.control_slots > 0 ? app->cfg.control_slots : 5;
+  return (size_t)(slots + EXTRA_WAITING) * CONN_ARENA;
+}
 
 static void start_conn_read(conn_t *c);
 static void accept_next_waiting(http_server_t *srv);

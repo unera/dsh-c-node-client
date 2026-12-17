@@ -17,6 +17,7 @@
 #include "app.h"
 #include "mem.h"
 #include "sha256.h"
+#include "backing.h"
 
 #define MAGIC 0x5c0ffee
 
@@ -47,6 +48,7 @@ typedef struct xfer {
   sha256_t hash;
   char hash_hex[65];
   char x_sha256[65];
+  int resp_backed;
 } xfer_t;
 
 typedef struct wsctx wsctx_t;
@@ -61,6 +63,7 @@ struct curlu {
   int xfer_count;
   int resp_cap;
   wsctx_t *ws;      /* one socket per client, allocated at init, reused on reconnect */
+  int ws_backed;
 };
 
 struct sockctx {
@@ -721,7 +724,9 @@ int curlu_init(curlu_t **out, uv_loop_t *loop, int max_requests, int resp_cap,
   uv_timer_init(loop, &c->timer);
   c->timer.data = c;
 
-  c->ws = calloc(1, sizeof(*c->ws));
+  c->ws = backing_alloc(sizeof(*c->ws));
+  if (c->ws) c->ws_backed = 1;
+  else c->ws = calloc(1, sizeof(*c->ws));
   if (!c->ws) {
     snprintf(err, errsz, "out of memory");
     curl_multi_cleanup(c->multi);
@@ -742,10 +747,15 @@ int curlu_init(curlu_t **out, uv_loop_t *loop, int max_requests, int resp_cap,
     x->magic = MAGIC;
     x->kind = 1;
     x->resp_cap = (size_t)resp_cap;
-    x->resp = calloc(1, (size_t)resp_cap);
-    if (!x->resp) {
-      snprintf(err, errsz, "out of memory");
-      return -1;
+    x->resp = backing_alloc((size_t)resp_cap);
+    if (x->resp) {
+      x->resp_backed = 1;
+    } else {
+      x->resp = calloc(1, (size_t)resp_cap);
+      if (!x->resp) {
+        snprintf(err, errsz, "out of memory");
+        return -1;
+      }
     }
   }
   *out = c;
@@ -776,14 +786,14 @@ void curlu_close(curlu_t *c) {
       x->easy = NULL;
     }
     curl_slist_free_all(x->headers);
-    free(x->resp);
+    if (!x->resp_backed) free(x->resp);
     x->resp = NULL;
   }
   free(c->xfers);
   if (c->ws) {
     if (c->ws->easy) curl_easy_cleanup(c->ws->easy);
     curl_slist_free_all(c->ws->headers);
-    free(c->ws);
+    if (!c->ws_backed) free(c->ws);
     c->ws = NULL;
   }
   curl_multi_cleanup(c->multi);

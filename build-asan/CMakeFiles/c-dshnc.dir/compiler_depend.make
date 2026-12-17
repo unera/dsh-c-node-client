@@ -329,6 +329,7 @@ CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: /home/dsh/work/ai/src/c-dshnc/src/curl_u
   /home/dsh/work/ai/src/c-dshnc/src/json.h \
   /home/dsh/work/ai/src/c-dshnc/src/log.h \
   /home/dsh/work/ai/src/c-dshnc/src/mem.h \
+  /home/dsh/work/ai/src/c-dshnc/src/sha256.h \
   /usr/include/alloca.h \
   /usr/include/arpa/inet.h \
   /usr/include/asm-generic/bitsperlong.h \
@@ -2050,19 +2051,19 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 
 /usr/lib/linux/uapi/x86/asm/socket.h:
 
-/home/dsh/work/ai/src/c-dshnc/src/http.c:
-
-/home/dsh/work/ai/src/c-dshnc/src/http.h:
-
-CMakeFiles/c-dshnc.dir/src/connect.c.o:
-
-/home/dsh/work/ai/src/c-dshnc/src/log.c:
-
 /usr/include/x86_64-linux-gnu/bits/ss_flags.h:
 
 /usr/include/x86_64-linux-gnu/bits/types/sig_atomic_t.h:
 
 /home/dsh/work/ai/src/c-dshnc/src/sha256.h:
+
+CMakeFiles/c-dshnc.dir/src/connect.c.o:
+
+/home/dsh/work/ai/src/c-dshnc/src/log.c:
+
+/home/dsh/work/ai/src/c-dshnc/src/http.c:
+
+/home/dsh/work/ai/src/c-dshnc/src/http.h:
 
 /home/dsh/work/ai/src/c-dshnc/src/proto.h:
 

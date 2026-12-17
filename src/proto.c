@@ -23,6 +23,7 @@ extern char **environ;
 #include "json.h"
 #include "log.h"
 #include "sha256.h"
+#include "backing.h"
 
 #define MAX_OUTPUT (48 * 1024)
 #ifndef PLATFORM_NAME
@@ -172,7 +173,8 @@ struct proto {
   int api_count;
   time_t started;
   job_t jobs[MAX_JOBS];
-  char *job_rings; /* MAX_JOBS × (out+err) × JOB_RING, allocated once at start */
+  char *job_rings; /* MAX_JOBS × 2 × JOB_RING, allocated once at start */
+  int job_rings_backed;
 
   int draining;        /* no new commands: wait for the running ones */
   int drain_done;
@@ -3236,6 +3238,14 @@ static void state_save(proto_t *p) {
 
 /* ── lifecycle ───────────────────────────────────────────────────────── */
 
+size_t proto_pool_bytes(const app_t *app) {
+  int slots = app->cfg.max_concurrent > 0 ? app->cfg.max_concurrent : 5;
+  int arena_bytes = app->cfg.arena_bytes > 0 ? app->cfg.arena_bytes : 1024 * 1024;
+  return SCRATCH_BYTES + (size_t)(slots + 1) * (size_t)arena_bytes +
+         (size_t)MAX_JOBS * 2 * JOB_RING +
+         (size_t)(slots + 4) * RESPONSE_BYTES + 128 * 1024;
+}
+
 int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t errsz) {
   proto_t *p = calloc(1, sizeof(*p));
   if (!p) {
@@ -3271,13 +3281,18 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
       return -1;
     }
   }
-  p->job_rings = calloc((size_t)MAX_JOBS * 2 * JOB_RING, 1);
-  if (!p->job_rings) {
-    snprintf(err, errsz, "cannot allocate job rings");
-    free(p->slots);
-    arena_destroy(&p->scratch);
-    free(p);
-    return -1;
+  p->job_rings = backing_alloc((size_t)MAX_JOBS * 2 * JOB_RING);
+  if (p->job_rings) {
+    p->job_rings_backed = 1;
+  } else {
+    p->job_rings = calloc((size_t)MAX_JOBS * 2 * JOB_RING, 1);
+    if (!p->job_rings) {
+      snprintf(err, errsz, "cannot allocate job rings");
+      free(p->slots);
+      arena_destroy(&p->scratch);
+      free(p);
+      return -1;
+    }
   }
   if (curlu_init(&p->net, loop, slots + 4, RESPONSE_BYTES, err, errsz) != 0) {
     free(p);
@@ -3312,7 +3327,7 @@ void proto_final_free(proto_t *p) {
     free(p->slots);
   }
   arena_destroy(&p->scratch);
-  free(p->job_rings);
+  if (!p->job_rings_backed) free(p->job_rings);
   free(p);
 }
 

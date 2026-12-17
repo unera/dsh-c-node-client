@@ -16,6 +16,7 @@ typedef struct arena {
   size_t size;
   size_t used;
   size_t peak;
+  int backed; /* the block is a slice of the file-backed region: never freed here */
 } arena_t;
 
 /** One allocation of `size` bytes for the whole lifetime; 0 on failure. */

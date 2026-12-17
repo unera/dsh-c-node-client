@@ -1281,3 +1281,52 @@ test('files-transfer: copyFromDevice uploads, copyToDevice downloads and verifie
   assert.strictEqual(denied.ok, false)
   assert.strictEqual(denied.code, 'path_denied')
 })
+
+test('arenaFile: all big pools live in one file-backed mapping', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-backing-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const arenaPath = join(dir, 'arena.bin')
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]`, arenaFile: arenaPath })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const st = await status(home.sock)
+  assert.strictEqual(st.backing.mode, 'file')
+  assert.ok(st.backing.bytes >= 2 * 1024 * 1024)
+  // POSIX: the file is unlinked right after mmap, the inode lives on
+  assert.strictEqual(existsSync(arenaPath), false)
+
+  // everything still works on the backed pools
+  const r = fake.waitResult(601)
+  fake.queue.push({
+    seq: 601, api: 1, method: 'exec',
+    args: { command: 'printf backed-ok' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 601
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.results[0].text, 'backed-ok')
+})
+
+test('arenaFile: an unusable path falls back to memory with a warning', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake, { arenaFile: '/nonexistent-cdshnc-dir/arena.bin' })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const st = await status(home.sock)
+  assert.strictEqual(st.backing.mode, 'memory')
+
+  const r = fake.waitResult(602)
+  fake.queue.push({
+    seq: 602, api: 1, method: 'exec',
+    args: { command: 'printf memory-ok' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 602
+  fake.pushState()
+  assert.strictEqual((await r).results[0].text, 'memory-ok')
+})

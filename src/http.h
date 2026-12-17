@@ -34,6 +34,8 @@ typedef struct http_server http_server_t;
 int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handler_t *handler,
                       int slots, http_server_t **out, char *err, size_t errsz);
 void http_server_close(http_server_t *srv);
+/** Bytes the connection pool will ask from the backing region. */
+size_t http_pool_bytes(const app_t *app);
 const char *http_server_address(const http_server_t *srv);
 
 #endif

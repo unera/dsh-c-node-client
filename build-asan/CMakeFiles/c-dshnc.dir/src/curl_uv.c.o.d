@@ -156,4 +156,5 @@ CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: \
  /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h \
  /home/dsh/work/ai/src/c-dshnc/src/mem.h \
- /home/dsh/work/ai/src/c-dshnc/src/sha256.h
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.h \
+ /home/dsh/work/ai/src/c-dshnc/src/backing.h

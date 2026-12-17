@@ -1,5 +1,7 @@
 #include "arena.h"
 
+#include "backing.h"
+
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +15,14 @@ static size_t align_up(size_t n) {
 int arena_init(arena_t *a, size_t size) {
   if (!a) return 0;
   if (size < 1024) size = 1024;
-  a->base = malloc(size);
-  if (!a->base) return 0;
+  a->backed = 0;
+  a->base = backing_alloc(size);
+  if (a->base) {
+    a->backed = 1;
+  } else {
+    a->base = malloc(size);
+    if (!a->base) return 0;
+  }
   a->size = size;
   a->used = 0;
   a->peak = 0;
@@ -23,7 +31,8 @@ int arena_init(arena_t *a, size_t size) {
 
 void arena_destroy(arena_t *a) {
   if (!a) return;
-  free(a->base);
+  if (!a->backed) free(a->base);
+  a->backed = 0;
   a->base = NULL;
   a->size = 0;
   a->used = 0;

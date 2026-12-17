@@ -46,6 +46,7 @@ typedef struct config {
 
   /* the local control API */
   char control[512];       /* unix:/path or tcp:host:port; empty — the default */
+  char arena_file[1024];   /* file backing for all big pools; empty — memory */
   char control_token[512]; /* empty — no auth (a unix socket with 0600) */
 } config_t;
 

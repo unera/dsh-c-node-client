@@ -333,6 +333,7 @@ CMakeFiles/c-dshnc.dir/src/curl_uv.c.o
  /home/dsh/work/ai/src/c-dshnc/src/json.h
  /home/dsh/work/ai/src/c-dshnc/src/log.h
  /home/dsh/work/ai/src/c-dshnc/src/mem.h
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.h
  /usr/include/alloca.h
  /usr/include/arpa/inet.h
  /usr/include/asm-generic/bitsperlong.h

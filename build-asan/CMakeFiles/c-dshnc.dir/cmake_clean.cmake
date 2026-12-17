@@ -2,6 +2,8 @@ file(REMOVE_RECURSE
   "CMakeFiles/c-dshnc.dir/link.d"
   "CMakeFiles/c-dshnc.dir/src/arena.c.o"
   "CMakeFiles/c-dshnc.dir/src/arena.c.o.d"
+  "CMakeFiles/c-dshnc.dir/src/backing.c.o"
+  "CMakeFiles/c-dshnc.dir/src/backing.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/config.c.o"
   "CMakeFiles/c-dshnc.dir/src/config.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/connect.c.o"

@@ -14,6 +14,7 @@
 #endif
 
 #include "mem.h"
+#include "backing.h"
 
 #define MAX_METHODS 64
 
@@ -77,6 +78,12 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_printf(out, ",\"maxConcurrent\":%d", app->cfg.max_concurrent);
   jb_printf(out, ",\"arenaBytes\":%d", app->cfg.arena_bytes);
   jb_printf(out, ",\"controlSlots\":%d", app->cfg.control_slots);
+  jb_puts(out, ",\"backing\":");
+  if (backing_enabled()) {
+    jb_printf(out, "{\"mode\":\"file\",\"bytes\":%zu}", backing_size());
+  } else {
+    jb_puts(out, "{\"mode\":\"memory\"}");
+  }
   mem_stats_t ms;
   mem_get_stats(&ms);
   jb_printf(out, ",\"mem\":{\"blocks\":%zu,\"bytes\":%zu,\"peakBytes\":%zu,\"allocs\":%llu,\"frees\":%llu}",

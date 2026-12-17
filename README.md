@@ -78,6 +78,12 @@ client; `DSHNC_HOME` moves the directory. Keys the C client reads so far:
 `server`, `name`, `workdir`, `roots`, `max`, `base`, `approver`,
 `maxConcurrent`, `pingInterval`, `maxPingIntervalFactor`, plus the new
 
+- `arenaFile` — a path to one file that backs all large pools (per-slot arenas,
+  scratch, connection arenas, job rings, transport buffers) through a single
+  `MAP_SHARED` mapping: under memory pressure the kernel can write the dirty
+  pages back and drop them — for hosts without swap. On POSIX the file is
+  unlinked right after `mmap`; without the key everything stays in plain
+  memory;
 - `control` — where the local control API listens: `unix:/path` or
   `tcp:127.0.0.1:PORT`; the default is `unix:$XDG_RUNTIME_DIR/c-dshnc.sock`
   (on Windows `tcp:127.0.0.1:0`);

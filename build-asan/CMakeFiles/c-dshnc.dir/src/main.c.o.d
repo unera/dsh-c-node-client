@@ -154,5 +154,6 @@ CMakeFiles/c-dshnc.dir/src/main.c.o: \
  /home/dsh/work/ai/src/c-dshnc/src/log.h \
  /home/dsh/work/ai/src/c-dshnc/src/proto.h \
  /home/dsh/work/ai/src/c-dshnc/src/connect.h \
+ /home/dsh/work/ai/src/c-dshnc/src/backing.h \
  /home/dsh/work/ai/src/c-dshnc/third_party/optparse.h \
  /home/dsh/work/ai/src/c-dshnc/src/mem.h

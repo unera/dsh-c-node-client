@@ -137,6 +137,7 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     take_scalar(&doc, root, "base", cfg->base, sizeof(cfg->base));
     take_scalar(&doc, root, "approver", cfg->approver, sizeof(cfg->approver));
     take_scalar(&doc, root, "control", cfg->control, sizeof(cfg->control));
+    take_scalar(&doc, root, "arenaFile", cfg->arena_file, sizeof(cfg->arena_file));
     take_scalar(&doc, root, "controlToken", cfg->control_token, sizeof(cfg->control_token));
     cfg->max_concurrent = take_int(&doc, root, "maxConcurrent", cfg->max_concurrent);
     cfg->arena_bytes = take_int(&doc, root, "arenaBytes", cfg->arena_bytes);

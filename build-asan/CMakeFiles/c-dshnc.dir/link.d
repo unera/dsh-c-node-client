@@ -17,6 +17,7 @@ c-dshnc: \
   CMakeFiles/c-dshnc.dir/src/proto.c.o \
   CMakeFiles/c-dshnc.dir/src/connect.c.o \
   CMakeFiles/c-dshnc.dir/src/sha256.c.o \
+  CMakeFiles/c-dshnc.dir/src/backing.c.o \
   /usr/lib/x86_64-linux-gnu/libyaml.so \
   /usr/lib/x86_64-linux-gnu/libcurl.so \
   /usr/lib/x86_64-linux-gnu/libuv.so \
@@ -112,6 +113,8 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 CMakeFiles/c-dshnc.dir/src/connect.c.o:
 
 CMakeFiles/c-dshnc.dir/src/sha256.c.o:
+
+CMakeFiles/c-dshnc.dir/src/backing.c.o:
 
 /usr/lib/x86_64-linux-gnu/libyaml.so:
 

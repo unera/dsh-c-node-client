@@ -208,6 +208,30 @@ src/arena.c.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/arena.c.s
 .PHONY : src/arena.c.s
 
+src/backing.o: src/backing.c.o
+.PHONY : src/backing.o
+
+# target to build an object file
+src/backing.c.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/backing.c.o
+.PHONY : src/backing.c.o
+
+src/backing.i: src/backing.c.i
+.PHONY : src/backing.i
+
+# target to preprocess a source file
+src/backing.c.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/backing.c.i
+.PHONY : src/backing.c.i
+
+src/backing.s: src/backing.c.s
+.PHONY : src/backing.s
+
+# target to generate assembly for a file
+src/backing.c.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/backing.c.s
+.PHONY : src/backing.c.s
+
 src/config.o: src/config.c.o
 .PHONY : src/config.o
 
@@ -513,6 +537,9 @@ help:
 	@echo "... src/arena.o"
 	@echo "... src/arena.i"
 	@echo "... src/arena.s"
+	@echo "... src/backing.o"
+	@echo "... src/backing.i"
+	@echo "... src/backing.s"
 	@echo "... src/config.o"
 	@echo "... src/config.i"
 	@echo "... src/config.s"

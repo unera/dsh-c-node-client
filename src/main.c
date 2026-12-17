@@ -17,6 +17,7 @@
 #include "log.h"
 #include "proto.h"
 #include "connect.h"
+#include "backing.h"
 #include "optparse.h"
 #include "mem.h"
 
@@ -223,6 +224,16 @@ int main(int argc, char **argv) {
   app.test_api = test_api;
   app.client_epoch = 0;
   app.max_commandno = 0;
+
+  if (app.cfg.arena_file[0]) {
+    size_t total = http_pool_bytes(&app) + proto_pool_bytes(&app) + 64 * 1024;
+    char berr[256] = "";
+    if (backing_init(app.cfg.arena_file, total, berr, sizeof(berr)) == 0) {
+      log_info("backing: %s mapped (%zu bytes, file-backed)", app.cfg.arena_file, total);
+    } else {
+      log_warn("backing: %s — falling back to memory", berr);
+    }
+  }
 
   rpc_register_builtins();
   rpc_register_test_methods();
