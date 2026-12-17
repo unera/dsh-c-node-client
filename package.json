@@ -1,0 +1,8 @@
+{
+  "name": "c-dshnc-tests",
+  "private": true,
+  "description": "test-only: the node tests act as the remote dsh-nodes server",
+  "devDependencies": {
+    "ws": "^8.18.0"
+  }
+}

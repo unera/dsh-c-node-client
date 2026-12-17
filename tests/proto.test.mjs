@@ -1,0 +1,374 @@
+// The protocol against a fake dsh-nodes server: a real HTTP server and a real
+// WebSocket server (node:http + ws), and the client driven only through its
+// own control socket and its own network traffic.
+import test from 'node:test'
+import assert from 'node:assert'
+import { spawn } from 'node:child_process'
+import http from 'node:http'
+import { WebSocketServer } from 'ws'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const BIN = process.env.CDSHNC_BIN || join(process.cwd(), 'build', 'c-dshnc')
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function waitFor (fn, what, timeout = 5000) {
+  const until = Date.now() + timeout
+  for (;;) {
+    const v = await fn()
+    if (v) return v
+    if (Date.now() > until) throw new Error(`timed out waiting for ${what}`)
+    await sleep(10)
+  }
+}
+
+class FakeNode {
+  constructor ({ token = 'node-token', epoch = 5, nodeId = 7 } = {}) {
+    this.token = token
+    this.epoch = epoch
+    this.nodeId = nodeId
+    this.maxCommandno = 0
+    this.requests = []
+    this.frames = []
+    this.connections = 0
+    this.queue = []
+    this.autoPong = true
+    this.announceEpochMismatch = false
+    this.resultWaiters = new Map()
+    this.ws = null
+  }
+
+  async start (t) {
+    this.server = http.createServer((req, res) => {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => this.route(req, res, Buffer.concat(chunks).toString('utf8')))
+    })
+    this.wss = new WebSocketServer({ noServer: true })
+    this.server.on('upgrade', (req, socket, head) => {
+      const proto = req.headers['sec-websocket-protocol']
+      if (proto !== this.token) {
+        this.upgradeRejected = proto
+        socket.write('HTTP/1.1 401 Unauthorized\r\nconnection: close\r\ncontent-length: 0\r\n\r\n')
+        socket.destroy()
+        return
+      }
+      this.wss.handleUpgrade(req, socket, head, (ws) => {
+        this.connections += 1
+        this.ws = ws
+        ws.on('message', (data) => {
+          const frame = JSON.parse(data.toString('utf8'))
+          this.frames.push(frame)
+          if (frame.t === 'ping' && this.autoPong) {
+            ws.send(JSON.stringify({ t: 'pong', no: frame.no }))
+          }
+        })
+      })
+    })
+    await new Promise((resolve) => this.server.listen(0, '127.0.0.1', resolve))
+    this.port = this.server.address().port
+    this.base = `http://127.0.0.1:${this.port}/dsh-nodes`
+    t.after(() => {
+      for (const ws of this.wss.clients) ws.terminate()
+      this.wss.close()
+      this.server.close()
+    })
+    return this
+  }
+
+  route (req, res, body) {
+    const url = new URL(req.url, 'http://x')
+    const entry = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), headers: req.headers, body: null }
+    if (body) { try { entry.body = JSON.parse(body) } catch { entry.body = body } }
+    this.requests.push(entry)
+    const json = (code, obj) => {
+      const text = JSON.stringify(obj)
+      res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
+      res.end(text)
+    }
+    if (req.method === 'PUT' && url.pathname === '/dsh-nodes/v1/announce') {
+      if (this.announceEpochMismatch) {
+        this.announceEpochMismatch = false
+        return json(409, { code: 'epoch-mismatch', message: 'stale epoch' })
+      }
+      return json(200, {
+        node: this.nodeId,
+        apis: [{ id: 1, name: 'shell', version: '1' }],
+        warnings: [],
+        epoch: this.epoch,
+        max_commandno: this.maxCommandno,
+      })
+    }
+    if (req.method === 'GET' && url.pathname === '/dsh-nodes/v1/commands') {
+      if (this.fetchEpochMismatch) {
+        this.fetchEpochMismatch = false
+        return json(409, { code: 'epoch-mismatch', message: 'stale epoch' })
+      }
+      const commands = []
+      const limit = Number(url.searchParams.get('limit') || 0) || 1
+      while (commands.length < limit && this.queue.length) {
+        const cmd = this.queue.shift()
+        commands.push(cmd)
+        if (cmd.seq > this.maxCommandno) this.maxCommandno = cmd.seq
+      }
+      return json(200, { commands, ready: this.queue.length, epoch: this.epoch, max_commandno: this.maxCommandno })
+    }
+    const m = /^\/dsh-nodes\/v1\/commands\/(\d+)\/result$/.exec(url.pathname)
+    if (req.method === 'POST' && m) {
+      const seq = Number(m[1])
+      const waiter = this.resultWaiters.get(seq)
+      if (waiter) { this.resultWaiters.delete(seq); waiter(entry.body) }
+      return json(200, { seq, ok: Boolean(entry.body?.ok) })
+    }
+    return json(404, { code: 'not_found', message: url.pathname })
+  }
+
+  pushState (ws = this.ws) {
+    if (!ws || ws.readyState !== 1) return
+    ws.send(JSON.stringify({ t: 'state', epoch: this.epoch, max_commandno: this.maxCommandno }))
+  }
+
+  waitResult (seq, timeout = 5000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no result for command ${seq}`)), timeout)
+      this.resultWaiters.set(seq, (body) => { clearTimeout(timer); resolve(body) })
+    })
+  }
+}
+
+function makeHome (t, fake, extra = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-proto-'))
+  const sock = join(dir, 'ctl.sock')
+  const lines = [
+    `server: ${fake.base}`,
+    `control: unix:${sock}`,
+    ...Object.entries(extra).map(([k, v]) => `${k}: ${v}`),
+  ]
+  writeFileSync(join(dir, 'config.yaml'), lines.join('\n') + '\n')
+  writeFileSync(join(dir, 'credentials.yaml'), `servers:\n  - url: ${fake.base}\n    token: ${fake.token}\n`)
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return { dir, sock }
+}
+
+function startClient (t, home) {
+  const child = spawn(BIN, [], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, DSHNC_HOME: home.dir, CDSHNC_LOG: 'normal' },
+  })
+  child.stderr.on('data', () => {})
+  const ready = new Promise((resolve, reject) => {
+    let out = ''
+    child.stdout.on('data', (chunk) => {
+      out += chunk
+      if (out.includes('listening')) resolve(out.trim().split('\n')[0])
+    })
+    child.on('exit', (code) => reject(new Error(`client exited early (${code})`)))
+  })
+  t.after(() => child.kill('SIGTERM'))
+  return { child, ready }
+}
+
+function ctl (sock, method, path, body) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? null : Buffer.from(JSON.stringify(body))
+    const req = http.request({
+      socketPath: sock,
+      method,
+      path,
+      headers: payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {},
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve({ status: res.statusCode, json: JSON.parse(text) })
+      })
+    })
+    req.on('error', reject)
+    if (payload) req.write(payload)
+    req.end()
+  })
+}
+
+const status = async (sock) => (await ctl(sock, 'GET', '/api/status')).json
+
+test('announce, websocket and an empty fetch: the loop sleeps on state frames', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+
+  const announce = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'announce')
+  assert.strictEqual(announce.method, 'PUT')
+  assert.strictEqual(announce.headers.authorization, 'Bearer node-token')
+  assert.strictEqual(announce.body.epoch, null)
+  assert.ok(announce.body.client_epoch >= 1)
+  assert.strictEqual(announce.body.apis[0].name, 'shell')
+  assert.strictEqual(announce.body.apis[0].methods[0].method, 'exec')
+
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  assert.strictEqual(fake.upgradeRejected, undefined, 'the token must come as a subprotocol')
+
+  const state = await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'client state frame')
+  assert.strictEqual(state.epoch, 5)
+  assert.strictEqual(state.client_epoch, announce.body.client_epoch)
+  assert.strictEqual(state.max_commandno, 0)
+
+  const fetch = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/commands'), 'commands fetch')
+  assert.strictEqual(fetch.method, 'GET')
+  assert.strictEqual(fetch.query.epoch, '5')
+  assert.strictEqual(fetch.query.client_epoch, String(announce.body.client_epoch))
+  assert.strictEqual(fetch.query.limit, '1')
+
+  // empty batch: a state frame again, and no polling
+  await waitFor(() => fake.frames.filter((f) => f.t === 'state').length >= 2, 'second state frame')
+  const requestsBefore = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+  await sleep(300)
+  const requestsAfter = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+  assert.strictEqual(requestsAfter, requestsBefore, 'the client must not poll')
+
+  const st = await status(home.sock)
+  assert.strictEqual(st.epoch, 5)
+  assert.strictEqual(st.clientEpoch, announce.body.client_epoch)
+  assert.strictEqual(st.maxCommandNo, 0)
+  assert.strictEqual(st.wsConnected, true)
+  assert.strictEqual(st.announced, true)
+  assert.strictEqual(st.nodeId, 7)
+})
+
+test('max_commandno is adopted from the state frame and from the fetch answer', async (t) => {
+  const fake = await new FakeNode().start(t)
+  fake.maxCommandno = 41
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  // the server names a number the client never saw: a hole in the numbering
+  fake.maxCommandno = 42
+  fake.pushState()
+  await waitFor(() => fake.frames.find((f) => f.t === 'state' && f.max_commandno === 42), 'state with adopted 42')
+
+  const fetch = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').at(-1)
+  assert.strictEqual(fetch.query.max_commandno, '42')
+  assert.strictEqual((await status(home.sock)).maxCommandNo, 42)
+})
+
+test('a command is fetched, executed, reported and closed', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const resultPromise = fake.waitResult(43)
+  fake.queue.push({
+    seq: 43,
+    api: 1,
+    method: 'exec',
+    args: { command: 'printf hello' },
+    timeout: 10,
+    sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 43
+  fake.pushState()
+
+  const result = await resultPromise
+  assert.strictEqual(result.ok, true)
+  assert.ok(Array.isArray(result.results) && result.results.length >= 2)
+  assert.strictEqual(result.results[0].text, 'hello')
+  const report = JSON.parse(result.results.at(-1).text)
+  assert.strictEqual(report.code, 0)
+
+  // after the result the client says state with the number it accepted
+  await waitFor(() => fake.frames.some((f) => f.t === 'state' && f.max_commandno === 43), 'state with 43')
+  const st = await status(home.sock)
+  assert.strictEqual(st.maxCommandNo, 43)
+
+  // and fetches again until the batch is empty
+  const fetches = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands')
+  assert.ok(fetches.length >= 2)
+})
+
+test('a command with a sandbox mode other than full is refused honestly', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const resultPromise = fake.waitResult(44)
+  fake.queue.push({
+    seq: 44,
+    api: 1,
+    method: 'exec',
+    args: { command: 'echo no' },
+    timeout: 10,
+    sandbox: { mode: 'rw' },
+  })
+  fake.maxCommandno = 44
+  fake.pushState()
+
+  const result = await resultPromise
+  assert.strictEqual(result.ok, false)
+  assert.strictEqual(result.code, 'sandbox_unavailable')
+})
+
+test('4409 closes the socket and the client re-announces with epoch null', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const firstAnnounce = fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce')
+
+  fake.epoch = 6
+  fake.ws.close(4409, 'epoch')
+
+  const second = await waitFor(
+    () => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce')[1],
+    're-announce', 5000,
+  )
+  assert.strictEqual(second.body.epoch, null)
+  assert.ok(second.body.client_epoch > firstAnnounce.body.client_epoch)
+  await waitFor(() => fake.frames.find((f) => f.t === 'state' && f.epoch === 6), 'state with epoch 6')
+})
+
+test('409 epoch-mismatch on the fetch resets the generation and re-announces', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  fake.fetchEpochMismatch = true
+  const { ready } = startClient(t, home)
+  await ready
+
+  const second = await waitFor(
+    () => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce')[1],
+    're-announce after 409', 5000,
+  )
+  assert.strictEqual(second.body.epoch, null)
+  assert.ok(second.body.client_epoch >= 2)
+})
+
+test('ping is answered with pong and a missed pong reconnects the socket', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake, { pingInterval: 1 })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+
+  const ping = await waitFor(() => fake.frames.find((f) => f.t === 'ping'), 'ping frame', 5000)
+  assert.strictEqual(typeof ping.no, 'number')
+  await sleep(300)
+  assert.strictEqual((await status(home.sock)).wsConnected, true)
+
+  // the server goes silent: no pong must be seen as a dead link
+  fake.autoPong = false
+  const pingsBefore = fake.frames.filter((f) => f.t === 'ping').length
+  await waitFor(() => fake.frames.filter((f) => f.t === 'ping').length > pingsBefore, 'second ping', 5000)
+  await waitFor(() => fake.connections >= 2, 'reconnect after missed pong', 8000)
+})

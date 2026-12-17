@@ -20,6 +20,15 @@ endif ()
 
 if (PkgConfig_FOUND)
   pkg_check_modules(YAML IMPORTED_TARGET yaml-0.1)
+  pkg_check_modules(CURL IMPORTED_TARGET libcurl)
+endif ()
+if (CURL_FOUND AND TARGET PkgConfig::CURL)
+  set(CURL_TARGET PkgConfig::CURL)
+else ()
+  find_path(CURL_INCLUDE_DIR curl/curl.h REQUIRED)
+  find_library(CURL_LIBRARY NAMES curl REQUIRED)
+  set(CURL_TARGET ${CURL_LIBRARY})
+  set(CURL_NEEDS_INCLUDE 1)
 endif ()
 if (YAML_FOUND AND TARGET PkgConfig::YAML)
   set(YAML_TARGET PkgConfig::YAML)
@@ -37,12 +46,18 @@ add_executable(c-dshnc
   src/json.c
   src/config.c
   src/optparse_impl.c
+  src/log.c
+  src/curl_uv.c
+  src/proto.c
 )
+if (CURL_NEEDS_INCLUDE)
+  target_include_directories(c-dshnc PRIVATE ${CURL_INCLUDE_DIR})
+endif ()
 target_include_directories(c-dshnc PRIVATE third_party)
 if (YAML_NEEDS_INCLUDE)
   target_include_directories(c-dshnc PRIVATE ${YAML_INCLUDE_DIR})
 endif ()
-target_link_libraries(c-dshnc PRIVATE ${YAML_TARGET})
+target_link_libraries(c-dshnc PRIVATE ${YAML_TARGET} ${CURL_TARGET})
 
 if (UV_FOUND AND TARGET PkgConfig::UV)
   target_link_libraries(c-dshnc PRIVATE PkgConfig::UV)

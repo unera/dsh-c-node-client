@@ -25,7 +25,9 @@ typedef struct app {
   /* test-only methods (test.*) are always compiled in, enabled at runtime */
   int test_api;
 
-  /* protocol state, empty until the remote loop exists */
+  /* protocol state, filled by the remote loop */
+  long node_id;
+  int announced;
   int epoch_known;
   long epoch;
   long client_epoch;

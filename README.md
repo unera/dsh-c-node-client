@@ -16,14 +16,23 @@ The protocol is the one documented in `dsh-nodes/spec/CLIENT-LOOP.md`:
 `max_commandno` is adopted from the server (both from the fetch answer and from
 a `state` frame), never recomputed by the client.
 
-## State
+## What works
 
-Only the local control API exists so far: an HTTP server on a unix socket (or
-loopback TCP where unix sockets are not available) serving
+- the remote loop: `announce`, WebSocket signals, fetching commands, executing
+  `shell.exec`, reporting results, the application-level ping with the growing
+  delay, epoch/client-epoch resets on 409/4409/4001;
+- `max_commandno` is adopted from the server (fetch answer and `state` frame),
+  never recomputed from what arrived;
+- the local control API: an HTTP server on a unix socket (or loopback TCP where
+  unix sockets are not available) serving
 
 - `GET /api/status` — the process and protocol state;
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
+
+Not yet: the sandbox (any command with a mode other than `full` is refused with
+`sandbox_unavailable`), the other plugins (files, job, session, approvals),
+file transfer, and the local GUI itself.
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer
@@ -59,8 +68,7 @@ cmake -B build
 cmake --build build
 ```
 
-Dependencies: libuv and libyaml (`yaml.h`); later a minimal static libcurl for
-the remote HTTP and WebSocket client.
+Dependencies: libuv, libyaml (`yaml.h`) and libcurl (8.11+ for `curl_ws_*`).
 
 ## Test
 

@@ -79,6 +79,9 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_printf(out, ",\"clientEpoch\":%ld", app->client_epoch);
   jb_printf(out, ",\"maxCommandNo\":%ld", app->max_commandno);
   jb_printf(out, ",\"wsConnected\":%s", app->ws_connected ? "true" : "false");
+  jb_printf(out, ",\"announced\":%s", app->announced ? "true" : "false");
+  if (app->node_id) jb_printf(out, ",\"nodeId\":%ld", app->node_id);
+  else jb_puts(out, ",\"nodeId\":null");
   jb_puts(out, "}");
 }
 

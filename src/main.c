@@ -9,6 +9,8 @@
 #include "http.h"
 #include "rpc.h"
 #include "config.h"
+#include "log.h"
+#include "proto.h"
 #include "optparse.h"
 
 static void on_signal(uv_signal_t *handle, int signum) {
@@ -98,6 +100,8 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  log_init(LOG_INFO);
+
   app_t app;
   memset(&app, 0, sizeof(app));
   app.started = time(NULL);
@@ -135,6 +139,14 @@ int main(int argc, char **argv) {
   snprintf(app.listen_spec, sizeof(app.listen_spec), "%s", app.cfg.control);
   snprintf(app.listen_address, sizeof(app.listen_address), "%s", http_server_address(srv));
 
+  proto_t *proto = NULL;
+  if (proto_start(&app, &loop, &proto, err, sizeof(err)) != 0) {
+    fprintf(stderr, "c-dshnc: %s\n", err);
+    http_server_close(srv);
+    uv_run(&loop, UV_RUN_NOWAIT);
+    return 1;
+  }
+
   uv_signal_t sigint, sigterm;
   uv_signal_init(&loop, &sigint);
   uv_signal_start(&sigint, on_signal, SIGINT);
@@ -146,6 +158,7 @@ int main(int argc, char **argv) {
 
   uv_run(&loop, UV_RUN_DEFAULT);
 
+  proto_stop(proto);
   http_server_close(srv);
   uv_signal_stop(&sigint);
   uv_signal_stop(&sigterm);

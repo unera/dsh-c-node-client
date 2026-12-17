@@ -1,0 +1,47 @@
+/**
+ * The transport: libcurl's multi interface driven by the libuv loop, plus
+ * WebSocket over the same easy handle (`curl_ws_*`).
+ *
+ * Everything here is transport and nothing else: no epochs, no command
+ * numbers. The protocol lives in proto.c.
+ */
+#ifndef CDSHNC_CURL_UV_H
+#define CDSHNC_CURL_UV_H
+
+#include <stddef.h>
+
+#include <curl/curl.h>
+#include <uv.h>
+
+#include "log.h"
+
+typedef struct curlu curlu_t;
+typedef struct curlu_req curlu_req_t;
+typedef struct curlu_ws curlu_ws_t;
+
+typedef void (*curlu_http_cb)(curlu_req_t *req, long status, const char *body, size_t len,
+                              const char *error, void *ud);
+typedef void (*curlu_ws_open_cb)(void *ud);
+typedef void (*curlu_ws_text_cb)(void *ud, const char *data, size_t len);
+typedef void (*curlu_ws_close_cb)(void *ud, int code, const char *reason);
+
+int curlu_init(curlu_t **out, uv_loop_t *loop, char *err, size_t errsz);
+void curlu_close(curlu_t *c);
+
+/**
+ * One HTTP request. The callback fires exactly once, with `error` set on a
+ * transport failure (status is then 0).
+ */
+curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const char *token,
+                        const char *content_type, const char *body, size_t body_len,
+                        curlu_http_cb cb, void *ud);
+void curlu_req_free(curlu_req_t *req);
+
+/** Open a WebSocket; `token` goes into Sec-WebSocket-Protocol, never the URL. */
+curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
+                          curlu_ws_open_cb on_open, curlu_ws_text_cb on_text,
+                          curlu_ws_close_cb on_close, void *ud, char *err, size_t errsz);
+int curlu_ws_send(curlu_ws_t *ws, const char *data, size_t len);
+void curlu_ws_close(curlu_ws_t *ws);
+
+#endif
