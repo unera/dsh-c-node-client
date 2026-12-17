@@ -104,7 +104,9 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_puts(out, "}");
 }
 
-static int m_status_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_status_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)params;
   (void)arena;
   (void)err;
@@ -113,7 +115,9 @@ static int m_status_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t
   return 0;
 }
 
-static int m_ping(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_ping(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)app;
   (void)params;
   (void)arena;
@@ -123,7 +127,9 @@ static int m_ping(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out,
   return 0;
 }
 
-static int m_rpc_list(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_rpc_list(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)params;
   (void)arena;
   (void)err;
@@ -146,7 +152,9 @@ static int m_rpc_list(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *
 
 /* ── test-only methods ───────────────────────────────────────────────── */
 
-static int m_test_echo(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_echo(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)app;
   (void)arena;
   (void)err;
@@ -172,7 +180,9 @@ static int m_test_echo(app_t *app, const jval_t *params, arena_t *arena, jbuf_t 
   return 0;
 }
 
-static int m_test_set_state(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_set_state(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)arena;
   (void)err;
   (void)errsz;
@@ -195,7 +205,9 @@ static int m_test_set_state(app_t *app, const jval_t *params, arena_t *arena, jb
   return 0;
 }
 
-static int m_test_memdump(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_memdump(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)app;
   (void)params;
   (void)arena;
@@ -209,7 +221,9 @@ static int m_test_memdump(app_t *app, const jval_t *params, arena_t *arena, jbuf
   return 0;
 }
 
-static int m_restart(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+static int m_restart(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
   (void)params;
   (void)arena;
   if (!app->request_restart) {
@@ -247,12 +261,7 @@ static const rpc_entry_t *find_method(const char *name, int allow_test) {
   return NULL;
 }
 
-typedef struct rpc_id {
-  int has;
-  int is_num;
-  double num;
-  char str[256];
-} rpc_id_t;
+typedef rpc_reply_id_t rpc_id_t;
 
 static void id_take(rpc_id_t *id, const jval_t *v) {
   id->has = 0;
@@ -294,7 +303,7 @@ static void rpc_error(jbuf_t *out, const rpc_id_t *id, const char *code, const c
   jb_puts(out, "}}");
 }
 
-static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *arena, jbuf_t *out) {
+static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *arena, jbuf_t *out, http_conn_t *conn) {
   /* the request lives in the connection arena; a body is bounded by it */
   char *text = arena_alloc(arena, body_len + 1);
   if (!text) {
@@ -341,7 +350,8 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *aren
     return 413;
   }
   char err[512] = "";
-  int rc = entry->fn(app, params, arena, &result, err, sizeof(err));
+  int rc = entry->fn(app, params, arena, &result, err, sizeof(err), conn, &id);
+  if (rc == 1) return -1; /* deferred: the method will call http_reply */
   if (rc != 0) {
     rpc_error(out, &id, "internal", err[0] ? err : "internal error");
     return 400;
@@ -356,7 +366,7 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *aren
 
 int rpc_route(app_t *app, const char *method, const char *target,
               const char *body, size_t body_len, arena_t *arena,
-              jbuf_t *out, const char **content_type) {
+              jbuf_t *out, const char **content_type, http_conn_t *conn) {
   *content_type = "application/json; charset=utf-8";
   jb_init_arena(out, arena, 4096);
   if (out->oom) return 413;
@@ -367,7 +377,7 @@ int rpc_route(app_t *app, const char *method, const char *target,
   }
 
   if (strcmp(method, "POST") == 0 && strcmp(target, "/rpc") == 0) {
-    return rpc_call(app, body, body_len, arena, out);
+    return rpc_call(app, body, body_len, arena, out, conn);
   }
 
   jb_puts(out, "{\"code\":\"not_found\",\"message\":\"no such route\"}");

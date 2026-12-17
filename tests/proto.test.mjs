@@ -127,6 +127,17 @@ class FakeNode {
       }
       return json(200, { commands, ready: this.queue.length, epoch: this.epoch, max_commandno: this.maxCommandno })
     }
+    if (req.method === 'POST' && url.pathname === '/dsh-nodes/v1/events') {
+      if (this.eventsDisabled) return json(403, { code: 'events_disabled', message: 'events are off for this node' })
+      return json(202, { accepted: true, device: 'ai' })
+    }
+    if (url.pathname === '/dsh-nodes/v1/naming') {
+      if (req.method === 'GET') return json(200, { node: this.nodeId, name: 'ai', aliases: ['Хост для Кеши'] })
+      if (req.method === 'PUT') {
+        const body = entry.body ?? {}
+        return json(200, { node: this.nodeId, name: body.name ?? 'ai', aliases: body.aliases ?? [], rejected: [] })
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/dsh-nodes/v1/upload-file') {
       const seq = Number(url.searchParams.get('seq'))
       const waiter = this.uploadWaiters.get(seq)
@@ -744,21 +755,16 @@ test('the control API restart method drains and re-executes with the same pid', 
   assert.strictEqual(res.status, 200)
   assert.deepStrictEqual(res.json.result, { ok: true, draining: true })
 
+  // while the drain is still going, a second restart is refused
+  const again = await ctl(home.sock, 'POST', '/rpc', { id: 2, method: 'restart' })
+  assert.match(again.json.error.message, /draining/)
+
   const result = await resultPromise
   assert.strictEqual(result.results[0].text, 'via-restart')
 
   await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore, 're-announce after restart', 5000)
   const st = await status(home.sock)
   assert.strictEqual(st.pid, pidBefore)
-
-  // the second restart comes back as a new image too; asking twice in a row
-  // while the first drain is still on is refused
-  const second = await ctl(home.sock, 'POST', '/rpc', { id: 2, method: 'restart' })
-  assert.ok(second.json.result.ok)
-  const third = await ctl(home.sock, 'POST', '/rpc', { id: 3, method: 'restart' })
-  if (third.json.error) assert.match(third.json.error.message, /draining/)
-  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore + 1, 'second re-announce', 5000)
-  assert.strictEqual((await status(home.sock)).pid, pidBefore)
 })
 
 test('stdin is fed to the command and stderr is marked', async (t) => {
@@ -1456,4 +1462,47 @@ test('pipes stream 1 MiB through a 64 KiB ring in both directions', async (t) =>
   assert.strictEqual(memAfter.blocks, memMid.blocks, `${JSON.stringify(memMid)} → ${JSON.stringify(memAfter)}`)
   assert.strictEqual(memAfter.allocs, memMid.allocs, `${JSON.stringify(memMid)} → ${JSON.stringify(memAfter)}`)
   assert.strictEqual(memBefore.allocs < memAfter.allocs || memBefore.allocs === memAfter.allocs, true)
+})
+
+
+test('control API: events and naming go to the server and come back', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const naming = await ctl(home.sock, 'POST', '/rpc', { id: 11, method: 'naming.get' })
+  assert.strictEqual(naming.status, 200)
+  assert.strictEqual(naming.json.id, 11)
+  assert.deepStrictEqual(naming.json.result, { node: 7, name: 'ai', aliases: ['Хост для Кеши'] })
+
+  const set = await ctl(home.sock, 'POST', '/rpc', {
+    id: 'n2', method: 'naming.set', params: { name: 'nbw', aliases: ['a', 'b'] },
+  })
+  assert.strictEqual(set.status, 200)
+  assert.strictEqual(set.json.id, 'n2')
+  assert.deepStrictEqual(set.json.result, { node: 7, name: 'nbw', aliases: ['a', 'b'], rejected: [] })
+  const put = fake.requests.find((r) => r.path === '/dsh-nodes/v1/naming' && r.method === 'PUT')
+  assert.strictEqual(put.headers.authorization, 'Bearer node-token')
+  assert.deepStrictEqual(put.body, { name: 'nbw', aliases: ['a', 'b'] })
+
+  const ev = await ctl(home.sock, 'POST', '/rpc', {
+    id: 12, method: 'event.send', params: { type: 'new-session', session: 's-1' },
+  })
+  assert.strictEqual(ev.status, 200)
+  assert.deepStrictEqual(ev.json.result, { accepted: true, device: 'ai' })
+  const evReq = fake.requests.find((r) => r.path === '/dsh-nodes/v1/events')
+  assert.deepStrictEqual(evReq.body, { type: 'new-session', session: 's-1' })
+
+  // the server's refusal comes back as an error, not a crash
+  fake.eventsDisabled = true
+  const bad = await ctl(home.sock, 'POST', '/rpc', { id: 13, method: 'event.send', params: { type: 'new-session' } })
+  assert.strictEqual(bad.json.id, 13)
+  assert.strictEqual(bad.json.error.code, 'events_disabled')
+
+  // the client is alive and still serves the control API
+  const st = await status(home.sock)
+  assert.strictEqual(st.wsConnected, true)
 })

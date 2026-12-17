@@ -17,11 +17,19 @@
 #include "arena.h"
 #include "json.h"
 
+typedef struct http_conn http_conn_t;
+
 typedef struct http_handler {
+  /** Return the HTTP status, or -1 when the answer is deferred: then the
+      handler must call http_reply() on the connection later. */
   int (*route)(app_t *app, const char *method, const char *target,
                const char *body, size_t body_len, arena_t *arena,
-               jbuf_t *out, const char **content_type);
+               jbuf_t *out, const char **content_type, http_conn_t *conn);
 } http_handler_t;
+
+/** Send a deferred answer. The body is copied into the connection arena. */
+void http_reply(http_conn_t *conn, int code, const char *content_type,
+                const char *body, size_t len);
 
 typedef struct http_server http_server_t;
 

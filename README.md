@@ -62,10 +62,12 @@ a `state` frame), never recomputed by the client.
 
 - `GET /api/status` — the process and protocol state;
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
-  local GUI uses.
+  local GUI uses: `status.get`, `ping`, `rpc.list`, `restart`, `event.send`
+  (`POST /v1/events` with the params object as the event), `naming.get`
+  (`GET /v1/naming`), `naming.set` (`PUT /v1/naming` with params `{name?, aliases?}`).
 
-Not yet: `/v1/events`, `/v1/naming`, portability (macOS/Windows), and the local
-GUI itself (later).
+Not yet: portability (macOS/Windows, static build) and the local GUI itself
+(later).
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer

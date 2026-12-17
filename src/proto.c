@@ -24,6 +24,8 @@ extern char **environ;
 #include "log.h"
 #include "sha256.h"
 #include "backing.h"
+#include "http.h"
+#include "rpc.h"
 
 #define MAX_OUTPUT (48 * 1024)
 #ifndef PLATFORM_NAME
@@ -3738,6 +3740,236 @@ static void state_save(proto_t *p) {
   rename(tmp, path);
 }
 
+static int rpc_event_send(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id);
+static int rpc_naming_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id);
+static int rpc_naming_set(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id);
+/* ── control API: events and naming (deferred answers) ───────────────── */
+
+typedef struct async_rpc {
+  http_conn_t *conn;
+  arena_t *arena;
+  rpc_reply_id_t id;
+} async_rpc_t;
+
+static void json_write_value(jbuf_t *b, const jval_t *v) {
+  if (!v) {
+    jb_puts(b, "null");
+    return;
+  }
+  switch (v->type) {
+    case J_NULL: jb_puts(b, "null"); break;
+    case J_BOOL: jb_puts(b, v->boolean ? "true" : "false"); break;
+    case J_NUM: jb_printf(b, "%g", v->num); break;
+    case J_STR: jb_json_str(b, v->str); break;
+    case J_ARR:
+      jb_puts(b, "[");
+      for (size_t i = 0; i < v->count; i++) {
+        if (i) jb_puts(b, ",");
+        json_write_value(b, v->items[i]);
+      }
+      jb_puts(b, "]");
+      break;
+    case J_OBJ:
+      jb_puts(b, "{");
+      for (size_t i = 0; i < v->count; i++) {
+        if (i) jb_puts(b, ",");
+        jb_json_str(b, v->keys[i]);
+        jb_puts(b, ":");
+        json_write_value(b, v->items[i]);
+      }
+      jb_puts(b, "}");
+      break;
+  }
+}
+
+static void async_reply_id_write(jbuf_t *b, const rpc_reply_id_t *id) {
+  if (!id->has) {
+    jb_puts(b, "null");
+  } else if (id->is_num) {
+    jb_printf(b, "%g", id->num);
+  } else if (id->str[0]) {
+    jb_json_str(b, id->str);
+  } else {
+    jb_puts(b, "null");
+  }
+}
+
+static void async_reply_ok(async_rpc_t *ctx, const char *result_json, size_t result_len) {
+  jbuf_t b;
+  jb_init_arena(&b, ctx->arena, 1024 + result_len);
+  if (b.oom) {
+    http_reply(ctx->conn, 500, "application/json; charset=utf-8",
+               "{\"code\":\"internal\",\"message\":\"out of memory\"}", 46);
+    return;
+  }
+  jb_puts(&b, "{\"id\":");
+  async_reply_id_write(&b, &ctx->id);
+  jb_puts(&b, ",\"result\":");
+  if (result_len && (result_json[0] == '{' || result_json[0] == '[')) {
+    if (result_len < (size_t)-1) {
+      /* raw JSON from the server: write it as is */
+      size_t need = b.len + result_len + 2;
+      if (need > b.cap) {
+        size_t cap = b.cap;
+        while (cap < need) cap *= 2;
+        /* the arena cannot grow a block in place: allocate a new one */
+        char *next = arena_alloc(ctx->arena, cap);
+        if (!next) {
+          jb_puts(&b, "null");
+          result_len = 0;
+        } else {
+          memcpy(next, b.data, b.len);
+          b.data = next;
+          b.cap = cap;
+        }
+      }
+      if (result_len) {
+        memcpy(b.data + b.len, result_json, result_len);
+        b.len += result_len;
+        b.data[b.len] = '\0';
+      }
+    }
+  } else {
+    jb_json_str(&b, result_json ? result_json : "");
+  }
+  jb_puts(&b, "}");
+  http_reply(ctx->conn, 200, "application/json; charset=utf-8", b.data ? b.data : "{}", b.len);
+}
+
+static void async_reply_error(async_rpc_t *ctx, const char *code, const char *message) {
+  jbuf_t b;
+  jb_init_arena(&b, ctx->arena, 512);
+  jb_puts(&b, "{\"id\":");
+  async_reply_id_write(&b, &ctx->id);
+  jb_puts(&b, ",\"error\":{\"code\":");
+  jb_json_str(&b, code);
+  jb_puts(&b, ",\"message\":");
+  jb_json_str(&b, message);
+  jb_puts(&b, "}}");
+  http_reply(ctx->conn, 200, "application/json; charset=utf-8", b.data ? b.data : "{}", b.len);
+}
+
+static void on_async_rpc_done(curlu_req_t *req, long status, const char *body, size_t len,
+                              const char *error, void *ud) {
+  async_rpc_t *ctx = ud;
+  (void)req;
+  if (error) {
+    async_reply_error(ctx, "transfer_failed", error);
+    return;
+  }
+  if (status < 200 || status >= 300) {
+    char code[64];
+    char message[512];
+    snprintf(code, sizeof(code), "http_%ld", status);
+    snprintf(message, sizeof(message), "the server refused (%ld)", status);
+    if (body && len) {
+      const char *perr = NULL;
+      char *text = arena_alloc(ctx->arena, len + 1);
+      if (text) {
+        memcpy(text, body, len);
+        text[len] = '\0';
+        jval_t *root = json_parse(ctx->arena, text, &perr);
+        if (root) {
+          const char *c = json_str(json_obj_get(root, "code"), NULL);
+          const char *m = json_str(json_obj_get(root, "message"), NULL);
+          if (c) snprintf(code, sizeof(code), "%s", c);
+          if (m) snprintf(message, sizeof(message), "%s", m);
+        }
+      }
+    }
+    async_reply_error(ctx, code, message);
+    return;
+  }
+  async_reply_ok(ctx, body ? body : "", len);
+}
+
+static int async_rpc_start(proto_t *p, const char *method, const char *path,
+                           const char *body, size_t body_len, arena_t *arena,
+                           http_conn_t *conn, const rpc_reply_id_t *id) {
+  async_rpc_t *ctx = arena_alloc(arena, sizeof(*ctx));
+  if (!ctx) return -1;
+  memset(ctx, 0, sizeof(*ctx));
+  if (id) ctx->id = *id;
+  ctx->conn = conn;
+  ctx->arena = arena;
+  char url[1400];
+  url_join(url, sizeof(url), p->app->cfg.server, path);
+  if (!curlu_http(p->net, method, url, p->app->cfg.token,
+                  body ? "application/json" : NULL, body, body_len, on_async_rpc_done, ctx)) {
+    http_reply(conn, 503, "application/json; charset=utf-8",
+               "{\"code\":\"busy\",\"message\":\"no free request slot\"}", 41);
+  }
+  return 1; /* deferred */
+}
+
+static int rpc_event_send(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id) {
+  (void)out;
+  (void)err;
+  (void)errsz;
+  proto_t *p = app->proto;
+  if (!p) return -1;
+  if (!params || params->type != J_OBJ) {
+    jbuf_t b;
+    jb_init_arena(&b, arena, 512);
+    jb_puts(&b, "{\"id\":");
+    async_reply_id_write(&b, id);
+    jb_puts(&b, ",\"error\":{\"code\":\"bad_args\",\"message\":\"params must be the event object\"}}");
+    http_reply(conn, 400, "application/json; charset=utf-8", b.data ? b.data : "{}", b.len);
+    return 1;
+  }
+  jbuf_t body;
+  jb_init_arena(&body, arena, 1024);
+  json_write_value(&body, params);
+  if (body.oom) {
+    http_reply(conn, 413, "application/json; charset=utf-8",
+               "{\"code\":\"too_large\",\"message\":\"event does not fit\"}", 43);
+    return 1;
+  }
+  return async_rpc_start(p, "POST", "/v1/events", body.data, body.len, arena, conn, id);
+}
+
+static int rpc_naming_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id) {
+  (void)params;
+  (void)out;
+  (void)err;
+  (void)errsz;
+  proto_t *p = app->proto;
+  if (!p) return -1;
+  return async_rpc_start(p, "GET", "/v1/naming", NULL, 0, arena, conn, id);
+}
+
+static int rpc_naming_set(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err,
+                          size_t errsz, http_conn_t *conn, const rpc_reply_id_t *id) {
+  (void)out;
+  (void)err;
+  (void)errsz;
+  proto_t *p = app->proto;
+  if (!p) return -1;
+  if (!params || params->type != J_OBJ) {
+    jbuf_t b;
+    jb_init_arena(&b, arena, 512);
+    jb_puts(&b, "{\"id\":");
+    async_reply_id_write(&b, id);
+    jb_puts(&b, ",\"error\":{\"code\":\"bad_args\",\"message\":\"params must be the naming object\"}}");
+    http_reply(conn, 400, "application/json; charset=utf-8", b.data ? b.data : "{}", b.len);
+    return 1;
+  }
+  jbuf_t body;
+  jb_init_arena(&body, arena, 1024);
+  json_write_value(&body, params);
+  if (body.oom) {
+    http_reply(conn, 413, "application/json; charset=utf-8",
+               "{\"code\":\"too_large\",\"message\":\"body does not fit\"}", 42);
+    return 1;
+  }
+  return async_rpc_start(p, "PUT", "/v1/naming", body.data, body.len, arena, conn, id);
+}
+
 /* ── lifecycle ───────────────────────────────────────────────────────── */
 
 size_t proto_pool_bytes(const app_t *app) {
@@ -3810,6 +4042,10 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   p->drain_timer.data = p;
   p->last_seen = now_ms(p);
   *out = p;
+  app->proto = p;
+  rpc_register("event.send", "POST /v1/events: a device event to the host", rpc_event_send);
+  rpc_register("naming.get", "GET /v1/naming: the node's name and aliases", rpc_naming_get);
+  rpc_register("naming.set", "PUT /v1/naming: change the node's name and aliases", rpc_naming_set);
   p->started = time(NULL);
   sessions_load(p);
   state_load(p);

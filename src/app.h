@@ -37,6 +37,9 @@ typedef struct app {
   int commands_slots;
   /* set by main: drain and re-exec (SIGHUP and the control API "restart") */
   int (*request_restart)(struct app *app);
+  /* the protocol object (opaque here), for the control API methods that need
+     the transport: events and naming */
+  void *proto;
 } app_t;
 
 #endif

@@ -21,6 +21,8 @@
 enum { CONN_FREE = 0, CONN_WAITING, CONN_ACTIVE, CONN_CLOSING };
 
 typedef struct conn conn_t;
+struct http_conn { int unused; }; /* http_conn_t is cast from conn_t* */
+
 
 typedef struct http_server {
   uv_loop_t *loop;
@@ -323,8 +325,13 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
   jb_init(&out);
   const char *ctype = "application/json; charset=utf-8";
   int code = srv && srv->app && srv->handler && srv->handler->route
-    ? srv->handler->route(srv->app, req.method, req.target, body, body_len, &c->arena, &out, &ctype)
+    ? srv->handler->route(srv->app, req.method, req.target, body, body_len, &c->arena, &out, &ctype, (http_conn_t *)c)
     : 500;
+  if (code == -1) {
+    /* the answer will be sent later: the connection stays open and holds its slot */
+    uv_read_stop(c->stream);
+    return;
+  }
   if (code <= 0) {
     code = 500;
     out.len = 0;
@@ -499,6 +506,13 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
   srv->started = 1;
   *out = srv;
   return 0;
+}
+
+void http_reply(http_conn_t *conn, int code, const char *content_type, const char *body, size_t len) {
+  conn_t *c = (conn_t *)conn;
+  if (!c || !c->stream) return;
+  if (code <= 0) code = 200;
+  respond(c, code, content_type ? content_type : "application/json; charset=utf-8", body ? body : "", len);
 }
 
 void http_server_close(http_server_t *srv) {

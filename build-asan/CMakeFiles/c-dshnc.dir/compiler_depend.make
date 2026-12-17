@@ -1178,9 +1178,11 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o: /home/dsh/work/ai/src/c-dshnc/src/proto.c 
   /home/dsh/work/ai/src/c-dshnc/src/backing.h \
   /home/dsh/work/ai/src/c-dshnc/src/config.h \
   /home/dsh/work/ai/src/c-dshnc/src/curl_uv.h \
+  /home/dsh/work/ai/src/c-dshnc/src/http.h \
   /home/dsh/work/ai/src/c-dshnc/src/json.h \
   /home/dsh/work/ai/src/c-dshnc/src/log.h \
   /home/dsh/work/ai/src/c-dshnc/src/proto.h \
+  /home/dsh/work/ai/src/c-dshnc/src/rpc.h \
   /home/dsh/work/ai/src/c-dshnc/src/sha256.h \
   /usr/include/alloca.h \
   /usr/include/arpa/inet.h \
