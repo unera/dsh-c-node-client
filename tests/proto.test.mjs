@@ -610,3 +610,109 @@ test('the control API restart method drains and re-executes with the same pid', 
   await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore + 1, 'second re-announce', 5000)
   assert.strictEqual((await status(home.sock)).pid, pidBefore)
 })
+
+test('stdin is fed to the command and stderr is marked', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r1 = fake.waitResult(81)
+  fake.queue.push({
+    seq: 81, api: 1, method: 'exec',
+    args: { command: 'cat', stdin: 'hello stdin' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 81
+  fake.pushState()
+  const res = await r1
+  assert.strictEqual(res.ok, true)
+  assert.strictEqual(res.results[0].text, 'hello stdin')
+
+  const r2 = fake.waitResult(82)
+  fake.queue.push({
+    seq: 82, api: 1, method: 'exec',
+    args: { command: 'echo oops >&2; exit 3' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 82
+  fake.pushState()
+  const res2 = await r2
+  assert.strictEqual(res2.ok, true)
+  assert.ok(res2.results[0].text.startsWith('[stderr] '))
+  assert.match(res2.results[0].text, /oops/)
+  const report = JSON.parse(res2.results.at(-1).text)
+  assert.strictEqual(report.code, 3)
+  assert.strictEqual(typeof report.cwd, 'string')
+})
+
+test('large output is clipped with a marker showing the real size', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r = fake.waitResult(83)
+  fake.queue.push({
+    seq: 83, api: 1, method: 'exec',
+    args: { command: 'head -c 60000 /dev/zero | tr "\\\\0" x' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 83
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.ok, true)
+  assert.match(res.results[0].text, /truncated: showing \d+ of 60000 bytes/)
+})
+
+test('a cancel command kills the running process', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const victim = fake.waitResult(85)
+  const killer = fake.waitResult(86)
+  fake.queue.push({
+    seq: 85, api: 1, method: 'exec',
+    args: { command: 'sleep 5' }, timeout: 20, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 85
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'sleep running')
+
+  fake.queue.push({
+    seq: 86, api: -1, method: '#INTERNAL.CANCEL', args: { seq: 85 }, timeout: 10,
+  })
+  fake.maxCommandno = 86
+  fake.pushState()
+
+  const rv = await victim
+  assert.strictEqual(rv.ok, false)
+  assert.strictEqual(rv.code, 'cancelled')
+  const rk = await killer
+  assert.strictEqual(rk.ok, true)
+  assert.match(rk.results[0].text, /"cancelled":true/)
+})
+
+test('client_epoch survives a restart of the client', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const first = startClient(t, home)
+  await first.ready
+  const a1 = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'first announce')
+  assert.strictEqual(a1.body.client_epoch, 1)
+  first.child.kill('SIGTERM')
+  await new Promise((resolve) => first.child.on('exit', resolve))
+
+  const second = startClient(t, home)
+  await second.ready
+  const a2 = await waitFor(
+    () => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce')[1],
+    'second announce', 5000,
+  )
+  assert.strictEqual(a2.body.client_epoch, 2)
+})

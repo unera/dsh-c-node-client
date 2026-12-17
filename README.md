@@ -23,6 +23,11 @@ a `state` frame), never recomputed by the client.
   delay, epoch/client-epoch resets on 409/4409/4001;
 - `max_commandno` is adopted from the server (fetch answer and `state` frame),
   never recomputed from what arrived;
+- `client_epoch` is kept in `<home>/c-dshnc.state.json`, so a restart of the
+  client does not bring a stale connection counter to the server;
+- `shell.exec`: stdout/stderr clipped at 48 KiB with a marker showing the real
+  size, stderr marked `[stderr] `, `stdin` fed to the command, `#INTERNAL.CANCEL`
+  kills the running process group;
 - parallel commands: `maxConcurrent` slots (default 5), each with its own arena
   (`arenaBytes`, default 1 MiB); a command and its result are built from that
   arena, reset when the slot is free again; a result that does not fit is
