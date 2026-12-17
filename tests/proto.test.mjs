@@ -991,7 +991,7 @@ test('announce declares shell, session and files with own versions and rules', a
   await ready
   const announce = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'announce')
   const names = announce.body.apis.map((a) => a.name)
-  assert.deepStrictEqual(names, ['shell', 'session', 'files'])
+  assert.deepStrictEqual(names, ['shell', 'session', 'files', 'job'])
   for (const api of announce.body.apis) {
     assert.match(api.version, /^c-dshnc-\d+\.\d+\.\d+$/, `api ${api.name} has its own version`)
     assert.ok(Array.isArray(api.methods) && api.methods.length >= 1)
