@@ -1,0 +1,234 @@
+#include "rpc.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#include <process.h>
+#define cdshnc_getpid _getpid
+#else
+#include <unistd.h>
+#define cdshnc_getpid getpid
+#endif
+
+#define MAX_METHODS 64
+
+typedef struct rpc_entry {
+  const char *name;
+  const char *description;
+  rpc_fn_t fn;
+} rpc_entry_t;
+
+static rpc_entry_t methods[MAX_METHODS];
+static int method_count = 0;
+
+void rpc_register(const char *name, const char *description, rpc_fn_t fn) {
+  if (method_count >= MAX_METHODS) return;
+  for (int i = 0; i < method_count; i++) {
+    if (strcmp(methods[i].name, name) == 0) {
+      methods[i].description = description;
+      methods[i].fn = fn;
+      return;
+    }
+  }
+  methods[method_count].name = name;
+  methods[method_count].description = description;
+  methods[method_count].fn = fn;
+  method_count++;
+}
+
+/* ── built-in methods ────────────────────────────────────────────────── */
+
+static void write_status(app_t *app, jbuf_t *out) {
+  long uptime = (long)(time(NULL) - app->started);
+  if (uptime < 0) uptime = 0;
+  jb_puts(out, "{");
+  jb_puts(out, "\"version\":");
+  jb_json_str(out, CDSHNC_VERSION);
+  jb_printf(out, ",\"pid\":%ld", (long)cdshnc_getpid());
+  jb_printf(out, ",\"uptimeSeconds\":%ld", uptime);
+  jb_puts(out, ",\"listen\":");
+  jb_json_str(out, app->listen_address);
+  if (app->epoch_known) jb_printf(out, ",\"epoch\":%ld", app->epoch);
+  else jb_puts(out, ",\"epoch\":null");
+  jb_printf(out, ",\"clientEpoch\":%ld", app->client_epoch);
+  jb_printf(out, ",\"maxCommandNo\":%ld", app->max_commandno);
+  jb_printf(out, ",\"wsConnected\":%s", app->ws_connected ? "true" : "false");
+  jb_puts(out, "}");
+}
+
+static int m_status_get(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)params;
+  (void)err;
+  (void)errsz;
+  write_status(app, out);
+  return 0;
+}
+
+static int m_ping(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)app;
+  (void)params;
+  (void)err;
+  (void)errsz;
+  jb_puts(out, "{\"pong\":true}");
+  return 0;
+}
+
+static int m_rpc_list(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)app;
+  (void)params;
+  (void)err;
+  (void)errsz;
+  jb_puts(out, "[");
+  for (int i = 0; i < method_count; i++) {
+    if (i) jb_puts(out, ",");
+    jb_puts(out, "{\"name\":");
+    jb_json_str(out, methods[i].name);
+    jb_puts(out, ",\"description\":");
+    jb_json_str(out, methods[i].description);
+    jb_puts(out, "}");
+  }
+  jb_puts(out, "]");
+  return 0;
+}
+
+void rpc_register_builtins(void) {
+  rpc_register("status.get", "process and protocol state", m_status_get);
+  rpc_register("ping", "liveness check of the control API", m_ping);
+  rpc_register("rpc.list", "list the registered methods", m_rpc_list);
+}
+
+/* ── the route ───────────────────────────────────────────────────────── */
+
+static const rpc_entry_t *find_method(const char *name) {
+  for (int i = 0; i < method_count; i++) {
+    if (strcmp(methods[i].name, name) == 0) return &methods[i];
+  }
+  return NULL;
+}
+
+typedef struct rpc_id {
+  int has;
+  int is_num;
+  double num;
+  char str[256];
+} rpc_id_t;
+
+static void id_take(rpc_id_t *id, const jval_t *v) {
+  id->has = 0;
+  id->is_num = 0;
+  id->num = 0;
+  id->str[0] = '\0';
+  if (!v) return;
+  if (v->type == J_NUM) {
+    id->has = 1;
+    id->is_num = 1;
+    id->num = v->num;
+  } else if (v->type == J_STR) {
+    id->has = 1;
+    id->is_num = 0;
+    snprintf(id->str, sizeof(id->str), "%s", v->str);
+  } else if (v->type == J_NULL) {
+    id->has = 1; /* explicit null: answer null */
+  }
+}
+
+static void id_write(jbuf_t *out, const rpc_id_t *id) {
+  if (!id->has) {
+    jb_puts(out, "null");
+  } else if (id->is_num) {
+    jb_printf(out, "%g", id->num);
+  } else if (id->str[0]) {
+    jb_json_str(out, id->str);
+  } else {
+    jb_puts(out, "null");
+  }
+}
+
+static void rpc_error(jbuf_t *out, const rpc_id_t *id, const char *code, const char *message) {
+  jb_puts(out, "{\"id\":");
+  id_write(out, id);
+  jb_puts(out, ",\"error\":{\"code\":");
+  jb_json_str(out, code);
+  jb_puts(out, ",\"message\":");
+  jb_json_str(out, message);
+  jb_puts(out, "}}");
+}
+
+static int rpc_call(app_t *app, const char *body, size_t body_len, jbuf_t *out) {
+  char *text = malloc(body_len + 1);
+  if (!text) return 500;
+  memcpy(text, body, body_len);
+  text[body_len] = '\0';
+  const char *perr = NULL;
+  jval_t *req = json_parse(text, &perr);
+  free(text);
+  if (!req) {
+    rpc_id_t noid = {0};
+    rpc_error(out, &noid, "bad_request", perr ? perr : "malformed JSON");
+    return 400;
+  }
+  if (req->type != J_OBJ) {
+    json_free(req);
+    rpc_id_t noid = {0};
+    rpc_error(out, &noid, "bad_request", "expected an object");
+    return 400;
+  }
+  rpc_id_t id;
+  id_take(&id, json_obj_get(req, "id"));
+  const char *name = json_str(json_obj_get(req, "method"), NULL);
+  if (!name) {
+    json_free(req);
+    rpc_error(out, &id, "bad_request", "the method is required");
+    return 400;
+  }
+  const rpc_entry_t *entry = find_method(name);
+  if (!entry) {
+    json_free(req);
+    rpc_error(out, &id, "unknown_method", "no such method");
+    return 400;
+  }
+  const jval_t *params = json_obj_get(req, "params");
+  if (params && params->type != J_OBJ && params->type != J_NULL) {
+    json_free(req);
+    rpc_error(out, &id, "bad_args", "params must be an object");
+    return 400;
+  }
+  jbuf_t result;
+  jb_init(&result);
+  char err[512] = "";
+  int rc = entry->fn(app, params, &result, err, sizeof(err));
+  if (rc != 0) {
+    rpc_error(out, &id, "internal", err[0] ? err : "internal error");
+    jb_free(&result);
+    json_free(req);
+    return 400;
+  }
+  jb_puts(out, "{\"id\":");
+  id_write(out, &id);
+  jb_puts(out, ",\"result\":");
+  jb_puts(out, result.data ? result.data : "null");
+  jb_puts(out, "}");
+  jb_free(&result);
+  json_free(req);
+  return 200;
+}
+
+int rpc_route(app_t *app, const char *method, const char *target,
+              const char *body, size_t body_len, jbuf_t *out, const char **content_type) {
+  *content_type = "application/json; charset=utf-8";
+
+  if (strcmp(method, "GET") == 0 && strcmp(target, "/api/status") == 0) {
+    write_status(app, out);
+    return 200;
+  }
+
+  if (strcmp(method, "POST") == 0 && strcmp(target, "/rpc") == 0) {
+    return rpc_call(app, body, body_len, out);
+  }
+
+  jb_puts(out, "{\"code\":\"not_found\",\"message\":\"no such route\"}");
+  return 404;
+}
