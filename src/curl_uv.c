@@ -44,7 +44,12 @@ typedef struct xfer {
   size_t up_left;
   int up_mode;
   FILE *down_file;
-  int stream_mode;    /* 1 — upload, 2 — download */
+  int stream_mode;    /* 1 — upload file, 2 — download file, 3 — upload stream, 4 — download stream */
+  curlu_read_fn prod_read;
+  void *prod_ud;
+  curlu_write_fn sink_write;
+  void *sink_ud;
+  int stream_paused;
   sha256_t hash;
   char hash_hex[65];
   char x_sha256[65];
@@ -175,6 +180,14 @@ static void multi_tick(curlu_t *c, curl_socket_t fd, int events) {
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   xfer_t *x = userdata;
   size_t n = size * nmemb;
+  if (x->stream_mode == 4 && x->status == 200) {
+    long r = x->sink_write ? x->sink_write(x->sink_ud, ptr, n) : (long)n;
+    if (r < 0) {
+      x->stream_paused = 1;
+      return CURL_WRITEFUNC_PAUSE;
+    }
+    return n;
+  }
   if (x->down_file && x->status == 200) {
     if (n) {
       if (fwrite(ptr, 1, n, x->down_file) != n) {
@@ -197,6 +210,15 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
 
 static size_t read_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   xfer_t *x = userdata;
+  if (x->stream_mode == 3) {
+    if (!x->prod_read) return 0;
+    long r = x->prod_read(x->prod_ud, ptr, size * nmemb);
+    if (r < 0) {
+      x->stream_paused = 1;
+      return CURL_READFUNC_PAUSE;
+    }
+    return (size_t)r;
+  }
   size_t want = size * nmemb;
   if (x->up_left == 0) return 0;
   if (want > x->up_left) want = x->up_left;
@@ -245,6 +267,11 @@ static void xfer_reset(xfer_t *x) {
   x->up_mode = 0;
   x->down_file = NULL;
   x->stream_mode = 0;
+  x->prod_read = NULL;
+  x->prod_ud = NULL;
+  x->sink_write = NULL;
+  x->sink_ud = NULL;
+  x->stream_paused = 0;
   x->hash_hex[0] = '\0';
   x->x_sha256[0] = '\0';
 }
@@ -446,6 +473,53 @@ curlu_req_t *curlu_download(curlu_t *c, const char *url, const char *token, FILE
     return NULL;
   }
   return (curlu_req_t *)x;
+}
+
+curlu_req_t *curlu_upload_stream(curlu_t *c, const char *url, const char *token,
+                                 curlu_read_fn read_fn, void *ud,
+                                 curlu_http_cb cb, void *cb_ud) {
+  xfer_t *x = xfer_start(c, url, token, cb, cb_ud);
+  if (!x) return NULL;
+  x->stream_mode = 3;
+  x->prod_read = read_fn;
+  x->prod_ud = ud;
+  curl_easy_setopt(x->easy, CURLOPT_UPLOAD, 1L);
+  curl_easy_setopt(x->easy, CURLOPT_CUSTOMREQUEST, "POST");
+  curl_easy_setopt(x->easy, CURLOPT_READFUNCTION, read_cb);
+  curl_easy_setopt(x->easy, CURLOPT_READDATA, x);
+  curl_easy_setopt(x->easy, CURLOPT_INFILESIZE_LARGE, (curl_off_t)-1); /* chunked */
+  x->headers = curl_slist_append(x->headers, "Content-Type: application/octet-stream");
+  x->headers = curl_slist_append(x->headers, "Expect:");
+  curl_easy_setopt(x->easy, CURLOPT_HTTPHEADER, x->headers);
+  if (xfer_begin(c, x) != 0) return NULL;
+  return (curlu_req_t *)x;
+}
+
+curlu_req_t *curlu_download_stream(curlu_t *c, const char *url, const char *token,
+                                   curlu_write_fn write_fn, void *ud,
+                                   curlu_http_cb cb, void *cb_ud) {
+  xfer_t *x = xfer_start(c, url, token, cb, cb_ud);
+  if (!x) return NULL;
+  x->stream_mode = 4;
+  x->sink_write = write_fn;
+  x->sink_ud = ud;
+  curl_easy_setopt(x->easy, CURLOPT_POST, 1L);
+  curl_easy_setopt(x->easy, CURLOPT_POSTFIELDSIZE, 0L);
+  curl_easy_setopt(x->easy, CURLOPT_POSTFIELDS, "");
+  curl_easy_setopt(x->easy, CURLOPT_HEADERFUNCTION, header_cb);
+  curl_easy_setopt(x->easy, CURLOPT_HEADERDATA, x);
+  if (xfer_begin(c, x) != 0) return NULL;
+  return (curlu_req_t *)x;
+}
+
+void curlu_req_resume(curlu_req_t *req) {
+  if (!req) return;
+  xfer_t *x = (xfer_t *)req;
+  if (x->magic != MAGIC || !x->easy || x->done) return;
+  if (!x->stream_paused) return;
+  x->stream_paused = 0;
+  curl_easy_pause(x->easy, CURLPAUSE_CONT);
+  multi_tick(x->c, CURL_SOCKET_TIMEOUT, 0);
 }
 
 void curlu_req_free(curlu_req_t *req) {

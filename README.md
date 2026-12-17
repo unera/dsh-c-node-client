@@ -42,12 +42,13 @@ a `state` frame), never recomputed by the client.
 - `files-transfer`: `copyFromDevice` (streams the file as `POST /v1/upload-file?seq=…`,
   `x-mode` from the file) and `copyToDevice` (streams the answer into `<path>.inprogress`,
   checks `x-sha256`, renames atomically); SHA-256 is computed while streaming;
-- `shell.pipeFromDevice` / `shell.pipeToDevice`: a command's stdout is spooled to a
-  temporary file (next to `arenaFile` when set, otherwise `tmpfile`) and uploaded;
-  the downloaded data becomes the command's stdin; the verdict mirrors the JS
-  client (`timeout`, `killed_by_signal`, `exit_nonzero`, `stoppedBySink` for an
-  empty stream), `pendingPath` names the host's `.inprogress` file; the stderr
-  tail is 4 KiB;
+- `shell.pipeFromDevice` / `shell.pipeToDevice`: live streams — the child's stdout
+  feeds the chunked upload through a 64 KiB ring (no temporary file, libcurl is
+  paused when the ring is empty or full), the response body is written into the
+  child's stdin from the same kind of ring; the verdict mirrors the JS client
+  (`timeout`, `killed_by_signal`, `exit_nonzero`, `stoppedBySink` for an empty
+  stream), `pendingPath` names the host's `.inprogress` file; the stderr tail is
+  4 KiB;
 - every announced api carries the client's own version `c-dshnc-<version>`, so
   the server never merges it with the JS client's contract;
 - every result carries `now` (node clock) for the `timing` rule;

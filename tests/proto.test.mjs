@@ -1388,3 +1388,72 @@ test('pipeFromDevice streams a command output to the host, pipeToDevice feeds it
   assert.strictEqual(res4.ok, false)
   assert.strictEqual(res4.code, 'exit_nonzero')
 })
+
+test('pipes stream 1 MiB through a 64 KiB ring in both directions', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-pipe2-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const sid = fake.apiId('shell')
+  const memBefore = (await status(home.sock)).mem
+
+  const up = fake.waitUpload(801)
+  const r1 = fake.waitResult(801)
+  fake.queue.push({
+    seq: 801, api: sid, method: 'pipeFromDevice',
+    args: { command: 'head -c 1048576 /dev/zero', hostPath: '/host/big.bin' }, timeout: 30,
+  })
+  fake.maxCommandno = 801
+  fake.pushState()
+  const entry = await up
+  const res1 = await r1
+  assert.strictEqual(entry.raw.length, 1048576)
+  assert.strictEqual(res1.ok, true)
+  assert.strictEqual(JSON.parse(res1.results[0].text).bytes, 1048576)
+
+  const big = 'b'.repeat(1048576)
+  fake.downloads.set(802, { content: big, sha256: null })
+  const out = join(dir, 'big.txt')
+  const r2 = fake.waitResult(802)
+  fake.queue.push({
+    seq: 802, api: sid, method: 'pipeToDevice',
+    args: { command: `cat > ${out}`, hostPath: '/host/big2.bin' }, timeout: 30,
+  })
+  fake.maxCommandno = 802
+  fake.pushState()
+  const res2 = await r2
+  assert.strictEqual(res2.ok, true)
+  assert.strictEqual(readFileSync(out, 'utf8').length, 1048576)
+  assert.strictEqual(JSON.parse(res2.results[0].text).bytes, 1048576)
+
+  // a second round: after the buffers reached their size nothing grows any more
+  const memMid = (await status(home.sock)).mem
+  const up2 = fake.waitUpload(803)
+  const r3 = fake.waitResult(803)
+  fake.queue.push({
+    seq: 803, api: sid, method: 'pipeFromDevice',
+    args: { command: 'head -c 1048576 /dev/zero', hostPath: '/host/big3.bin' }, timeout: 30,
+  })
+  fake.maxCommandno = 803
+  fake.pushState()
+  await up2
+  assert.strictEqual((await r3).ok, true)
+  fake.downloads.set(804, { content: big, sha256: null })
+  const r4 = fake.waitResult(804)
+  fake.queue.push({
+    seq: 804, api: sid, method: 'pipeToDevice',
+    args: { command: `cat > ${out}`, hostPath: '/host/big4.bin' }, timeout: 30,
+  })
+  fake.maxCommandno = 804
+  fake.pushState()
+  const res4 = await r4
+  assert.strictEqual(res4.ok, true, JSON.stringify(res4))
+  const memAfter = (await status(home.sock)).mem
+  assert.strictEqual(memAfter.blocks, memMid.blocks, `${JSON.stringify(memMid)} → ${JSON.stringify(memAfter)}`)
+  assert.strictEqual(memAfter.allocs, memMid.allocs, `${JSON.stringify(memMid)} → ${JSON.stringify(memAfter)}`)
+  assert.strictEqual(memBefore.allocs < memAfter.allocs || memBefore.allocs === memAfter.allocs, true)
+})
