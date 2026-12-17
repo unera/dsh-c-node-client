@@ -138,6 +138,7 @@ CMakeFiles/c-dshnc.dir/src/http.c.o: \
  /usr/include/uv/threadpool.h /usr/include/uv/linux.h \
  /home/dsh/work/ai/src/c-dshnc/src/app.h \
  /home/dsh/work/ai/src/c-dshnc/src/json.h \
+ /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h /usr/include/ctype.h \
  /usr/include/stdlib.h /usr/include/x86_64-linux-gnu/bits/waitflags.h \
  /usr/include/x86_64-linux-gnu/bits/waitstatus.h /usr/include/alloca.h \

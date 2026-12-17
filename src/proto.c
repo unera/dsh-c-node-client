@@ -5,16 +5,59 @@
 #include <string.h>
 #include <time.h>
 
+#include "arena.h"
 #include "curl_uv.h"
 #include "json.h"
 #include "log.h"
-#include "mem.h"
 
-#define CMD_LIMIT 1
 #define MAX_OUTPUT (48 * 1024)
 #define GROW_AFTER_TICKS 5
+#define SCRATCH_BYTES (256 * 1024)
+#define RESPONSE_BYTES (128 * 1024)
 
-typedef struct exec_ctx exec_ctx_t;
+enum { SLOT_FREE = 0, SLOT_RUNNING, SLOT_REPORTING, SLOT_CLOSING };
+
+static const char OOM_RESULT[] =
+  "{\"ok\":false,\"code\":\"internal\",\"message\":\"arena exhausted: result does not fit\"}";
+
+typedef struct proto proto_t;
+
+typedef struct slot {
+  proto_t *p;
+  int state;
+  int counted; /* in app->commands_running */
+  arena_t arena;
+  long seq;
+
+  char *command;
+  char *cwd;
+  int has_cwd;
+  int timeout_s;
+
+  jbuf_t out;
+  jbuf_t errout;
+
+  uv_process_t proc;
+  uv_pipe_t out_pipe;
+  uv_pipe_t err_pipe;
+  uv_timer_t timer;
+  int proc_open;
+  int out_open;
+  int err_open;
+  int timer_open;
+  int timer_started;
+
+  int proc_exited;
+  int out_closed;
+  int err_closed;
+  int exit_status;
+  int term_signal;
+  int timed_out;
+  int spawn_failed;
+  int done;
+  int open_handles;
+  const char *result_body;
+} slot_t;
 
 struct proto {
   app_t *app;
@@ -25,11 +68,10 @@ struct proto {
   int announced;
   int announcing;
   int fetching;
-  curlu_req_t *fetch_req;
   curlu_ws_t *ws;
-  int ws_closing;      /* we closed the socket ourselves: ignore its close event */
+  int ws_closing;
   int wake_pending;
-  int suppressed;      /* 4001 replaced: nothing to reconnect to */
+  int suppressed;
 
   uv_timer_t retry_timer;
   int retry_started;
@@ -44,38 +86,12 @@ struct proto {
   uint64_t last_seen;
   int ticks_without_commands;
 
-  exec_ctx_t *exec;
+  arena_t scratch; /* bodies and parsed answers of the protocol itself */
+  slot_t *slots;
+  int slot_count;
 };
 
-struct exec_ctx {
-  proto_t *p;
-  long seq;
-  char command[8192];
-  char cwd[1024];
-  int has_cwd;
-  int timeout_s;
-  int spawn_failed;
-
-  jbuf_t out;
-  jbuf_t err;
-  size_t out_total;
-  size_t err_total;
-
-  uv_process_t proc;
-  uv_pipe_t out_pipe;
-  uv_pipe_t err_pipe;
-  int proc_exited;
-  int out_closed;
-  int err_closed;
-  int exit_status;
-  int term_signal;
-  int timed_out;
-  uv_timer_t timer;
-  int timer_started;
-  int done;
-  char *result_body;
-};
-
+/* forward declarations */
 static void start_fetch_if_idle(proto_t *p);
 static void do_announce(proto_t *p);
 static void open_ws(proto_t *p);
@@ -87,6 +103,8 @@ static void reset_generation(proto_t *p, const char *why);
 static void on_ping_timer(uv_timer_t *timer);
 static void result_done(curlu_req_t *req, long status, const char *body, size_t len,
                         const char *error, void *ud);
+static void slot_finalize_free(slot_t *s);
+static void slot_close_handles(slot_t *s);
 
 static uint64_t now_ms(proto_t *p) {
   return uv_now(p->loop);
@@ -202,15 +220,18 @@ static void ws_dead(proto_t *p, const char *why) {
 
 static void send_state(proto_t *p) {
   if (!p->ws || !p->app->ws_connected) return;
-  jbuf_t b;
-  jb_init(&b);
-  jb_puts(&b, "{\"t\":\"state\",\"epoch\":");
-  if (p->app->epoch_known) jb_printf(&b, "%ld", p->app->epoch);
-  else jb_puts(&b, "null");
-  jb_printf(&b, ",\"client_epoch\":%ld", p->app->client_epoch);
-  jb_printf(&b, ",\"max_commandno\":%ld}", p->app->max_commandno);
-  curlu_ws_send(p->ws, b.data, b.len);
-  jb_free(&b);
+  char frame[192];
+  int n;
+  if (p->app->epoch_known) {
+    n = snprintf(frame, sizeof(frame),
+                 "{\"t\":\"state\",\"epoch\":%ld,\"client_epoch\":%ld,\"max_commandno\":%ld}",
+                 p->app->epoch, p->app->client_epoch, p->app->max_commandno);
+  } else {
+    n = snprintf(frame, sizeof(frame),
+                 "{\"t\":\"state\",\"epoch\":null,\"client_epoch\":%ld,\"max_commandno\":%ld}",
+                 p->app->client_epoch, p->app->max_commandno);
+  }
+  if (n > 0) curlu_ws_send(p->ws, frame, (size_t)n);
 }
 
 static void shell_api_json(jbuf_t *b) {
@@ -236,16 +257,15 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
     schedule_retry(p, p->backoff_ms);
     return;
   }
+  arena_reset(&p->scratch);
   const char *perr = NULL;
-  char *text = malloc(len + 1);
-  if (!text) {
-    schedule_retry(p, 1000);
-    return;
+  char *text = arena_alloc(&p->scratch, len + 1);
+  jval_t *root = NULL;
+  if (text) {
+    memcpy(text, body, len);
+    text[len] = '\0';
+    root = json_parse(&p->scratch, text, &perr);
   }
-  memcpy(text, body, len);
-  text[len] = '\0';
-  jval_t *root = json_parse(text, &perr);
-  free(text);
 
   if (status == 200 && root) {
     const jval_t *epoch = json_obj_get(root, "epoch");
@@ -268,7 +288,6 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
     log_info("announced: node=%ld epoch=%ld", p->app->node_id, p->app->epoch);
     if (!p->ws) open_ws(p);
     start_fetch_if_idle(p);
-    json_free(root);
     return;
   }
 
@@ -285,7 +304,6 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
       p->app->epoch_known = 0;
       p->app->epoch = 0;
     }
-    json_free(root);
     schedule_retry(p, 0);
     return;
   }
@@ -293,12 +311,10 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
     log_error("announce: token rejected (401)");
     p->announced = 0;
     p->app->announced = 0;
-    json_free(root);
     schedule_retry(p, 30000);
     return;
   }
   log_warn("announce: unexpected HTTP %ld %s", status, code ? code : "");
-  json_free(root);
   p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
   schedule_retry(p, p->backoff_ms);
 }
@@ -309,8 +325,9 @@ static void do_announce(proto_t *p) {
   p->announcing = 1;
   p->app->client_epoch += 1;
 
+  arena_reset(&p->scratch);
   jbuf_t b;
-  jb_init(&b);
+  jb_init_arena(&b, &p->scratch, 4096);
   jb_puts(&b, "{\"epoch\":");
   if (p->app->epoch_known) jb_printf(&b, "%ld", p->app->epoch);
   else jb_puts(&b, "null");
@@ -331,6 +348,12 @@ static void do_announce(proto_t *p) {
   long uptime = (long)(time(NULL) - p->app->started);
   if (uptime < 0) uptime = 0;
   jb_printf(&b, ",\"uptimeSeconds\":%ld}", uptime);
+  if (b.oom) {
+    p->announcing = 0;
+    log_error("announce: does not fit the scratch arena");
+    schedule_retry(p, 1000);
+    return;
+  }
 
   char url[1024];
   url_join(url, sizeof(url), p->app->cfg.server, "/v1/announce");
@@ -341,7 +364,6 @@ static void do_announce(proto_t *p) {
     log_warn("announce: cannot start the request");
     schedule_retry(p, 1000);
   }
-  jb_free(&b);
 }
 
 /* ── WebSocket ───────────────────────────────────────────────────────── */
@@ -360,16 +382,18 @@ static void ws_on_open(void *ud) {
 static void ws_on_text(void *ud, const char *data, size_t len) {
   proto_t *p = ud;
   if (p->stopped) return;
-  const char *perr = NULL;
-  char *text = malloc(len + 1);
-  if (!text) return;
+  arena_reset(&p->scratch);
+  char *text = arena_alloc(&p->scratch, len + 1);
+  if (!text) {
+    log_warn("ws: frame does not fit the scratch arena");
+    return;
+  }
   memcpy(text, data, len);
   text[len] = '\0';
-  jval_t *frame = json_parse(text, &perr);
-  free(text);
+  const char *perr = NULL;
+  jval_t *frame = json_parse(&p->scratch, text, &perr);
   if (!frame || frame->type != J_OBJ) {
     log_warn("ws: bad frame: %s", perr ? perr : "not an object");
-    json_free(frame);
     return;
   }
   const char *t = json_str(json_obj_get(frame, "t"), NULL);
@@ -382,7 +406,6 @@ static void ws_on_text(void *ud, const char *data, size_t len) {
         p->app->epoch = e;
       } else if (p->app->epoch != e) {
         log_warn("ws: epoch %ld, ours %ld — reset", e, p->app->epoch);
-        json_free(frame);
         reset_generation(p, "epoch-mismatch");
         return;
       }
@@ -405,7 +428,6 @@ static void ws_on_text(void *ud, const char *data, size_t len) {
   } else {
     log_debug("ws: unknown frame t=%s", t ? t : "(none)");
   }
-  json_free(frame);
 }
 
 static void ws_on_close(void *ud, int code, const char *reason) {
@@ -481,296 +503,345 @@ static void schedule_retry(proto_t *p, long ms) {
   p->retry_started = 1;
 }
 
-/* ── building results ────────────────────────────────────────────────── */
+/* ── slots: command execution on arenas ──────────────────────────────── */
 
-static void build_result(exec_ctx_t *x) {
+static void on_slot_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
+static void on_slot_exit(uv_process_t *proc, long exit_status, int term_signal);
+static void on_slot_timeout(uv_timer_t *timer);
+static void on_slot_handle_closed(uv_handle_t *h);
+
+static void slot_output_append(jbuf_t *b, const char *data, size_t n) {
+  if (b->oom) return;
+  if (!b->data) return;
+  size_t room = b->cap > b->len + 1 ? b->cap - b->len - 1 : 0;
+  if (n > room) n = room;
+  if (n) {
+    memcpy(b->data + b->len, data, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+  }
+}
+
+static void on_slot_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+  (void)suggested;
+  slot_t *s = h->data;
+  /* the read buffer comes from the slot arena: one block per read */
+  buf->base = arena_alloc(&s->arena, 4096);
+  buf->len = buf->base ? 4096 : 0;
+}
+
+static void slot_close_handles(slot_t *s) {
+  if (s->state == SLOT_CLOSING) return;
+  s->state = SLOT_CLOSING;
+  if (s->timer_open) {
+    s->timer_open = 0;
+    uv_timer_stop(&s->timer);
+    uv_close((uv_handle_t *)&s->timer, on_slot_handle_closed);
+  }
+  if (s->out_open) {
+    s->out_open = 0;
+    uv_close((uv_handle_t *)&s->out_pipe, on_slot_handle_closed);
+  }
+  if (s->err_open) {
+    s->err_open = 0;
+    uv_close((uv_handle_t *)&s->err_pipe, on_slot_handle_closed);
+  }
+  if (s->proc_open) {
+    s->proc_open = 0;
+    uv_close((uv_handle_t *)&s->proc, on_slot_handle_closed);
+  }
+  if (s->open_handles == 0) slot_finalize_free(s);
+}
+
+static void slot_finalize_free(slot_t *s) {
+  if (s->state != SLOT_CLOSING) return;
+  proto_t *p = s->p;
+  if (s->counted) {
+    p->app->commands_running--;
+    s->counted = 0;
+  }
+  arena_reset(&s->arena);
+  s->state = SLOT_FREE;
+  s->result_body = NULL;
+  if (!p->stopped) start_fetch_if_idle(p);
+}
+
+static void on_slot_handle_closed(uv_handle_t *h) {
+  slot_t *s = h->data;
+  if (s->open_handles > 0) s->open_handles--;
+  if (s->open_handles == 0 && s->state == SLOT_CLOSING) slot_finalize_free(s);
+}
+
+static void slot_build_result(slot_t *s) {
   jbuf_t b;
-  jb_init(&b);
-  if (x->spawn_failed) {
+  jb_init_arena(&b, &s->arena, 2048);
+  if (b.oom) {
+    s->result_body = OOM_RESULT;
+    return;
+  }
+  if (s->spawn_failed) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"internal\",\"message\":\"cannot spawn the shell\"}");
-  } else if (x->timed_out) {
+  } else if (s->timed_out) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"timeout\",\"message\":\"command timed out\"}");
   } else {
     jb_puts(&b, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":");
-    jb_json_str(&b, x->out.data ? x->out.data : "");
+    jb_json_str(&b, s->out.data ? s->out.data : "");
     jb_puts(&b, "},{\"type\":\"text\",\"text\":");
-    jb_json_str(&b, x->err.data ? x->err.data : "");
+    jb_json_str(&b, s->errout.data ? s->errout.data : "");
     jb_puts(&b, "},{\"type\":\"text\",\"text\":");
-    jbuf_t report;
-    jb_init(&report);
-    if (x->term_signal) jb_printf(&report, "{\"code\":null,\"signal\":%d}", x->term_signal);
-    else jb_printf(&report, "{\"code\":%d,\"signal\":null}", x->exit_status);
-    jb_json_str(&b, report.data ? report.data : "{}");
-    jb_free(&report);
+    char report[128];
+    if (s->term_signal) snprintf(report, sizeof(report), "{\"code\":null,\"signal\":%d}", s->term_signal);
+    else snprintf(report, sizeof(report), "{\"code\":%d,\"signal\":null}", s->exit_status);
+    jb_json_str(&b, report);
     jb_puts(&b, "}]}");
   }
-  x->result_body = b.data;
+  if (b.oom) s->result_body = OOM_RESULT;
+  else s->result_body = b.data;
 }
 
-static void on_exec_final_close(uv_handle_t *h) {
-  exec_ctx_t *x = h->data;
-  jb_free(&x->out);
-  jb_free(&x->err);
-  free(x->result_body);
-  free(x);
-}
-
-/* The context dies with its timer: every other handle (the child, its pipes)
-   was closed before this, so nothing touches x after the free. */
-static void exec_cleanup(exec_ctx_t *x) {
-  if (x->timer_started) uv_timer_stop(&x->timer);
-  x->timer_started = 0;
-  uv_close((uv_handle_t *)&x->timer, on_exec_final_close);
-}
-
-static void try_finish_exec(exec_ctx_t *x) {
-  if (x->done) return;
-  if (!x->proc_exited || !x->out_closed || !x->err_closed) return;
-  x->done = 1;
-  proto_t *p = x->p;
-  build_result(x);
+static void slot_report(slot_t *s) {
+  proto_t *p = s->p;
+  if (!s->result_body) slot_build_result(s);
   char url[1024];
   char path[128];
-  snprintf(path, sizeof(path), "/v1/commands/%ld/result", x->seq);
+  snprintf(path, sizeof(path), "/v1/commands/%ld/result", s->seq);
   url_join(url, sizeof(url), p->app->cfg.server, path);
-  log_debug("command seq=%ld done: code=%d signal=%d timed_out=%d", x->seq, x->exit_status,
-            x->term_signal, x->timed_out);
+  s->state = SLOT_REPORTING;
+  log_debug("command seq=%ld done: code=%d signal=%d timed_out=%d", s->seq, s->exit_status,
+            s->term_signal, s->timed_out);
   if (!curlu_http(p->net, "POST", url, p->app->cfg.token, "application/json",
-                  x->result_body, strlen(x->result_body), result_done, x)) {
-    log_warn("result seq=%ld: cannot start the request", x->seq);
-    p->exec = NULL;
-    exec_cleanup(x);
+                  s->result_body, strlen(s->result_body), result_done, s)) {
+    log_warn("result seq=%ld: cannot start the request", s->seq);
+    slot_close_handles(s);
   }
+}
+
+static void slot_try_finish(slot_t *s) {
+  if (s->done) return;
+  if (!s->proc_exited || !s->out_closed || !s->err_closed) return;
+  s->done = 1;
+  if (s->timer_open) {
+    uv_timer_stop(&s->timer);
+    s->timer_started = 0;
+  }
+  slot_report(s);
 }
 
 static void result_done(curlu_req_t *req, long status, const char *body, size_t len,
                         const char *error, void *ud) {
-  exec_ctx_t *x = ud;
-  proto_t *p = x->p;
+  slot_t *s = ud;
+  proto_t *p = s->p;
   (void)req;
   (void)body;
   (void)len;
-  if (error) log_warn("result seq=%ld: %s", x->seq, error);
-  else if (status != 200) log_warn("result seq=%ld: HTTP %ld", x->seq, status);
-  else log_debug("result seq=%ld: delivered", x->seq);
-  p->exec = NULL;
-  exec_cleanup(x);
+  if (error) log_warn("result seq=%ld: %s", s->seq, error);
+  else if (status != 200) log_warn("result seq=%ld: HTTP %ld", s->seq, status);
+  else log_debug("result seq=%ld: delivered", s->seq);
   if (p->stopped) return;
   send_state(p);
-  start_fetch_if_idle(p);
+  slot_close_handles(s);
 }
 
-/* ── shell execution ─────────────────────────────────────────────────── */
-
-static void on_pipe_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
-  (void)h;
-  (void)suggested;
-  buf->base = malloc(4096);
-  buf->len = buf->base ? 4096 : 0;
-}
-
-static void append_output(jbuf_t *b, size_t *total, const char *data, size_t n) {
-  *total += n;
-  if (b->len >= (size_t)MAX_OUTPUT) return;
-  size_t room = (size_t)MAX_OUTPUT - b->len;
-  if (n > room) n = room;
-  if (b->len + n + 1 > b->cap) {
-    size_t cap = b->cap ? b->cap : 1024;
-    while (cap < b->len + n + 1) cap *= 2;
-    char *next = realloc(b->data, cap);
-    if (!next) return;
-    b->data = next;
-    b->cap = cap;
-  }
-  memcpy(b->data + b->len, data, n);
-  b->len += n;
-  b->data[b->len] = '\0';
-}
-
-static void add_clipped_marker(jbuf_t *b, size_t total) {
-  if (total <= (size_t)MAX_OUTPUT) return;
-  char marker[128];
-  snprintf(marker, sizeof(marker), "\n[output clipped: shown %d of %zu bytes]", MAX_OUTPUT, total);
-  size_t mlen = strlen(marker);
-  if (b->len + mlen + 1 > b->cap) {
-    size_t cap = b->cap ? b->cap : 1024;
-    while (cap < b->len + mlen + 1) cap *= 2;
-    char *next = realloc(b->data, cap);
-    if (!next) return;
-    b->data = next;
-    b->cap = cap;
-  }
-  memcpy(b->data + b->len, marker, mlen);
-  b->len += mlen;
-  b->data[b->len] = '\0';
-}
-
-static void on_exec_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
-  exec_ctx_t *x = stream->data;
+static void on_slot_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+  slot_t *s = stream->data;
   if (nread > 0) {
-    if (stream == (uv_stream_t *)&x->out_pipe) append_output(&x->out, &x->out_total, buf->base, (size_t)nread);
-    else append_output(&x->err, &x->err_total, buf->base, (size_t)nread);
-    free(buf->base);
+    if (stream == (uv_stream_t *)&s->out_pipe) slot_output_append(&s->out, buf->base, (size_t)nread);
+    else slot_output_append(&s->errout, buf->base, (size_t)nread);
     return;
   }
-  free(buf->base);
   if (nread < 0) {
     uv_read_stop(stream);
-    if (stream == (uv_stream_t *)&x->out_pipe) {
-      x->out_closed = 1;
-      add_clipped_marker(&x->out, x->out_total);
+    if (stream == (uv_stream_t *)&s->out_pipe) {
+      s->out_closed = 1;
+      if (s->out_open) {
+        s->out_open = 0;
+        uv_close((uv_handle_t *)&s->out_pipe, on_slot_handle_closed);
+      }
     } else {
-      x->err_closed = 1;
-      add_clipped_marker(&x->err, x->err_total);
+      s->err_closed = 1;
+      if (s->err_open) {
+        s->err_open = 0;
+        uv_close((uv_handle_t *)&s->err_pipe, on_slot_handle_closed);
+      }
     }
-    uv_close((uv_handle_t *)stream, NULL);
-    try_finish_exec(x);
+    slot_try_finish(s);
   }
 }
 
-static void on_exec_exit(uv_process_t *proc, long exit_status, int term_signal) {
-  exec_ctx_t *x = proc->data;
-  x->proc_exited = 1;
-  x->exit_status = (int)exit_status;
-  x->term_signal = term_signal;
-  uv_close((uv_handle_t *)proc, NULL);
-  try_finish_exec(x);
+static void on_slot_exit(uv_process_t *proc, long exit_status, int term_signal) {
+  slot_t *s = proc->data;
+  s->proc_exited = 1;
+  s->exit_status = (int)exit_status;
+  s->term_signal = term_signal;
+  if (s->proc_open) {
+    s->proc_open = 0;
+    uv_close((uv_handle_t *)proc, on_slot_handle_closed);
+  }
+  slot_try_finish(s);
 }
 
-static void on_exec_timeout(uv_timer_t *timer) {
-  exec_ctx_t *x = timer->data;
-  if (x->proc_exited) return;
-  x->timed_out = 1;
-  log_warn("command seq=%ld: timeout after %ds — killing", x->seq, x->timeout_s);
-  uv_process_kill(&x->proc, SIGKILL);
+static void on_slot_timeout(uv_timer_t *timer) {
+  slot_t *s = timer->data;
+  if (s->proc_exited) return;
+  s->timed_out = 1;
+  log_warn("command seq=%ld: timeout after %ds — killing", s->seq, s->timeout_s);
+  uv_process_kill(&s->proc, SIGKILL);
 }
 
-static void start_exec(proto_t *p, long seq, const char *command, const char *cwd,
-                       int timeout_s) {
-  exec_ctx_t *x = calloc(1, sizeof(*x));
-  if (!x) {
-    log_error("command seq=%ld: out of memory", seq);
+static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s) {
+  proto_t *p = s->p;
+  uv_loop_t *loop = p->loop;
+  s->command = arena_strdup(&s->arena, command);
+  if (cwd && *cwd) {
+    s->cwd = arena_strdup(&s->arena, cwd);
+    s->has_cwd = 1;
+  }
+  s->timeout_s = timeout_s > 0 ? timeout_s : 60;
+  if (!s->command) {
+    s->spawn_failed = 1;
+    s->proc_exited = 1;
+    s->out_closed = 1;
+    s->err_closed = 1;
+    slot_try_finish(s);
     return;
   }
-  x->p = p;
-  x->seq = seq;
-  snprintf(x->command, sizeof(x->command), "%s", command);
-  if (cwd && *cwd) {
-    snprintf(x->cwd, sizeof(x->cwd), "%s", cwd);
-    x->has_cwd = 1;
-  }
-  x->timeout_s = timeout_s > 0 ? timeout_s : 60;
-  jb_init(&x->out);
-  jb_init(&x->err);
-  p->exec = x;
-
-  uv_loop_t *loop = p->loop;
-  uv_timer_init(loop, &x->timer);
-  x->timer.data = x;
 
   char *argv[4];
   argv[0] = "/bin/sh";
   argv[1] = "-c";
-  argv[2] = x->command;
+  argv[2] = s->command;
   argv[3] = NULL;
 
   uv_process_options_t opts;
   memset(&opts, 0, sizeof(opts));
   opts.file = argv[0];
   opts.args = argv;
-  opts.exit_cb = on_exec_exit;
-  if (x->has_cwd) opts.cwd = x->cwd;
+  opts.exit_cb = on_slot_exit;
+  if (s->has_cwd) opts.cwd = s->cwd;
 
   uv_stdio_container_t stdio[3];
   memset(stdio, 0, sizeof(stdio));
   stdio[0].flags = UV_IGNORE;
   stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
-  stdio[1].data.stream = (uv_stream_t *)&x->out_pipe;
+  stdio[1].data.stream = (uv_stream_t *)&s->out_pipe;
   stdio[2].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
-  stdio[2].data.stream = (uv_stream_t *)&x->err_pipe;
+  stdio[2].data.stream = (uv_stream_t *)&s->err_pipe;
   opts.stdio = stdio;
   opts.stdio_count = 3;
 
-  uv_pipe_init(loop, &x->out_pipe, 0);
-  uv_pipe_init(loop, &x->err_pipe, 0);
-  x->out_pipe.data = x;
-  x->err_pipe.data = x;
+  uv_timer_init(loop, &s->timer);
+  s->timer.data = s;
+  s->timer_open = 1;
+  s->open_handles++;
+  uv_pipe_init(loop, &s->out_pipe, 0);
+  s->out_pipe.data = s;
+  s->out_open = 1;
+  s->open_handles++;
+  uv_pipe_init(loop, &s->err_pipe, 0);
+  s->err_pipe.data = s;
+  s->err_open = 1;
+  s->open_handles++;
 
-  int rc = uv_spawn(loop, &x->proc, &opts);
+  int rc = uv_spawn(loop, &s->proc, &opts);
   if (rc != 0) {
-    log_warn("command seq=%ld: cannot spawn: %s", seq, uv_strerror(rc));
-    x->spawn_failed = 1;
-    x->proc_exited = 1;
-    x->out_closed = 1;
-    x->err_closed = 1;
-    uv_close((uv_handle_t *)&x->out_pipe, NULL);
-    uv_close((uv_handle_t *)&x->err_pipe, NULL);
-    try_finish_exec(x);
+    log_warn("command seq=%ld: cannot spawn: %s", s->seq, uv_strerror(rc));
+    s->spawn_failed = 1;
+    s->proc_exited = 1;
+    s->out_closed = 1;
+    s->err_closed = 1;
+    slot_try_finish(s);
     return;
   }
-  x->proc.data = x;
-  uv_read_start((uv_stream_t *)&x->out_pipe, on_pipe_alloc, on_exec_pipe);
-  uv_read_start((uv_stream_t *)&x->err_pipe, on_pipe_alloc, on_exec_pipe);
-  uv_timer_start(&x->timer, on_exec_timeout, (uint64_t)x->timeout_s * 1000, 0);
-  x->timer_started = 1;
+  s->proc.data = s;
+  s->proc_open = 1;
+  s->open_handles++;
+  uv_read_start((uv_stream_t *)&s->out_pipe, on_slot_alloc, on_slot_pipe);
+  uv_read_start((uv_stream_t *)&s->err_pipe, on_slot_alloc, on_slot_pipe);
+  uv_timer_start(&s->timer, on_slot_timeout, (uint64_t)s->timeout_s * 1000, 0);
+  s->timer_started = 1;
 }
 
-static void answer_simple(proto_t *p, long seq, const char *json) {
-  exec_ctx_t *x = calloc(1, sizeof(*x));
-  if (!x) return;
-  x->p = p;
-  x->seq = seq;
-  x->done = 1;
-  jb_init(&x->out);
-  jb_init(&x->err);
-  x->result_body = strdup(json);
-  x->proc_exited = 1;
-  x->out_closed = 1;
-  x->err_closed = 1;
-  uv_timer_init(p->loop, &x->timer);
-  x->timer.data = x;
-  p->exec = x;
-  char url[1024];
-  char path[128];
-  snprintf(path, sizeof(path), "/v1/commands/%ld/result", seq);
-  url_join(url, sizeof(url), p->app->cfg.server, path);
-  if (!curlu_http(p->net, "POST", url, p->app->cfg.token, "application/json",
-                  x->result_body, strlen(x->result_body), result_done, x)) {
-    p->exec = NULL;
-    exec_cleanup(x);
-  }
+/* A quick answer (control commands, refusals): the body is static memory,
+   so no arena is needed and no process starts. */
+static void slot_answer_static(slot_t *s, const char *body) {
+  s->result_body = body;
+  s->proc_exited = 1;
+  s->out_closed = 1;
+  s->err_closed = 1;
+  s->done = 1;
+  s->state = SLOT_REPORTING;
+  slot_report(s);
 }
 
-static void handle_command(proto_t *p, const jval_t *cmd) {
+static void slot_start_command(slot_t *s, const jval_t *cmd) {
+  proto_t *p = s->p;
+  arena_reset(&s->arena);
+  s->seq = 0;
+  s->command = NULL;
+  s->cwd = NULL;
+  s->has_cwd = 0;
+  s->timeout_s = 0;
+  s->proc_open = 0;
+  s->out_open = 0;
+  s->err_open = 0;
+  s->timer_open = 0;
+  s->timer_started = 0;
+  s->proc_exited = 0;
+  s->out_closed = 0;
+  s->err_closed = 0;
+  s->exit_status = 0;
+  s->term_signal = 0;
+  s->timed_out = 0;
+  s->spawn_failed = 0;
+  s->done = 0;
+  s->open_handles = 0;
+  s->result_body = NULL;
+  s->counted = 0;
+  s->state = SLOT_RUNNING;
   const jval_t *seq_v = json_obj_get(cmd, "seq");
-  long seq = (seq_v && seq_v->type == J_NUM) ? (long)seq_v->num : 0;
+  s->seq = (seq_v && seq_v->type == J_NUM) ? (long)seq_v->num : 0;
+  p->app->commands_running++;
+  s->counted = 1;
+
+  jb_init_arena(&s->out, &s->arena, MAX_OUTPUT + 64);
+  if (s->out.oom) {
+    /* even the output buffer did not fit: answer from static memory */
+    slot_answer_static(s, OOM_RESULT);
+    return;
+  }
+  jb_init_arena(&s->errout, &s->arena, MAX_OUTPUT + 64);
+  if (s->errout.oom) {
+    slot_answer_static(s, OOM_RESULT);
+    return;
+  }
+
   const char *method = json_str(json_obj_get(cmd, "method"), "");
   if (strcmp(method, "#INTERNAL.FLUSH") == 0) {
-    answer_simple(p, seq, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"flushed\\\":true}\"}]}");
+    slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"flushed\\\":true}\"}]}");
     return;
   }
   if (strcmp(method, "#INTERNAL.CANCEL") == 0) {
-    answer_simple(p, seq, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"ignored\\\":\\\"#INTERNAL.CANCEL\\\"}\"}]}");
+    slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"ignored\\\":\\\"#INTERNAL.CANCEL\\\"}\"}]}");
     return;
   }
   if (strncmp(method, "#INTERNAL.", 10) == 0) {
-    answer_simple(p, seq, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"control command not supported\"}");
+    slot_answer_static(s, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"control command not supported\"}");
     return;
   }
   if (strcmp(method, "exec") != 0) {
-    answer_simple(p, seq, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"only exec is implemented\"}");
+    slot_answer_static(s, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"only exec is implemented\"}");
     return;
   }
   const jval_t *args = json_obj_get(cmd, "args");
   const char *command = json_str(json_obj_get(args, "command"), NULL);
   if (!command || !*command) {
-    answer_simple(p, seq, "{\"ok\":false,\"code\":\"bad_args\",\"message\":\"command is required\"}");
+    slot_answer_static(s, "{\"ok\":false,\"code\":\"bad_args\",\"message\":\"command is required\"}");
     return;
   }
   const jval_t *sb = json_obj_get(cmd, "sandbox");
   const char *mode = json_str(json_obj_get(sb, "mode"), "full");
   if (mode && strcmp(mode, "full") != 0) {
-    answer_simple(p, seq, "{\"ok\":false,\"code\":\"sandbox_unavailable\",\"message\":\"c-dshnc has no sandbox: only mode full is supported\"}");
+    slot_answer_static(s, "{\"ok\":false,\"code\":\"sandbox_unavailable\",\"message\":\"c-dshnc has no sandbox: only mode full is supported\"}");
     return;
   }
   const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
@@ -779,16 +850,35 @@ static void handle_command(proto_t *p, const jval_t *cmd) {
   const jval_t *tv = json_obj_get(args, "timeout");
   if (!tv) tv = json_obj_get(cmd, "timeout");
   if (tv && tv->type == J_NUM) timeout_s = (int)tv->num;
-  log_info("command seq=%ld: exec (timeout=%ds)", seq, timeout_s > 0 ? timeout_s : 60);
-  start_exec(p, seq, command, cwd, timeout_s);
+  log_info("command seq=%ld: exec (timeout=%ds)", s->seq, timeout_s > 0 ? timeout_s : 60);
+  slot_start_exec(s, command, cwd, timeout_s);
 }
+
+static int count_free_slots(proto_t *p) {
+  int free_count = 0;
+  for (int i = 0; i < p->slot_count; i++) {
+    if (p->slots[i].state == SLOT_FREE) free_count++;
+  }
+  return free_count;
+}
+
+static slot_t *take_free_slot(proto_t *p) {
+  for (int i = 0; i < p->slot_count; i++) {
+    if (p->slots[i].state == SLOT_FREE) {
+      p->slots[i].state = SLOT_RUNNING;
+      return &p->slots[i];
+    }
+  }
+  return NULL;
+}
+
+/* ── commands fetch ──────────────────────────────────────────────────── */
 
 static void on_fetch_response(curlu_req_t *req, long status, const char *body, size_t len,
                               const char *error, void *ud) {
   proto_t *p = ud;
   (void)req;
   p->fetching = 0;
-  p->fetch_req = NULL;
   if (p->stopped) return;
   if (error) {
     log_warn("commands: %s", error);
@@ -796,13 +886,17 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
     schedule_retry(p, p->backoff_ms);
     return;
   }
-  char *text = malloc(len + 1);
-  if (!text) return;
+  arena_reset(&p->scratch);
+  char *text = arena_alloc(&p->scratch, len + 1);
+  if (!text) {
+    log_warn("commands: response does not fit the scratch arena");
+    schedule_retry(p, 1000);
+    return;
+  }
   memcpy(text, body, len);
   text[len] = '\0';
   const char *perr = NULL;
-  jval_t *root = json_parse(text, &perr);
-  free(text);
+  jval_t *root = json_parse(&p->scratch, text, &perr);
 
   if (status == 409) {
     const char *code = NULL;
@@ -813,19 +907,16 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
     log_warn("commands: 409 %s", code ? code : "");
     char codebuf[64];
     snprintf(codebuf, sizeof(codebuf), "%s", code ? code : "409");
-    json_free(root);
     reset_generation(p, codebuf);
     return;
   }
   if (status == 401) {
     log_error("commands: token rejected (401)");
-    json_free(root);
     schedule_retry(p, 30000);
     return;
   }
   if (status != 200 || !root) {
     log_warn("commands: HTTP %ld %s", status, perr ? perr : "");
-    json_free(root);
     p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
     schedule_retry(p, p->backoff_ms);
     return;
@@ -839,7 +930,6 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
       p->app->epoch = e;
     } else if (p->app->epoch != e) {
       log_warn("commands: epoch %ld, ours %ld — reset", e, p->app->epoch);
-      json_free(root);
       reset_generation(p, "epoch-mismatch");
       return;
     }
@@ -847,43 +937,57 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
   adopt_commandno(p, json_obj_get(root, "max_commandno"));
 
   const jval_t *commands = json_obj_get(root, "commands");
-  const jval_t *first = NULL;
-  if (commands && commands->type == J_ARR && commands->count > 0) first = commands->items[0];
-  if (first && first->type == J_OBJ) {
-    const jval_t *seq = json_obj_get(first, "seq");
-    if (seq && seq->type == J_NUM && (long)seq->num > p->app->max_commandno) {
-      p->app->max_commandno = (long)seq->num;
-    }
-    p->ticks_without_commands = 0;
-    note_seen(p);
-    p->backoff_ms = 0;
-    handle_command(p, first);
-  } else {
-    send_state(p);
-    if (p->wake_pending) {
-      p->wake_pending = 0;
-      start_fetch_if_idle(p);
+  int started = 0;
+  if (commands && commands->type == J_ARR) {
+    for (size_t i = 0; i < commands->count; i++) {
+      const jval_t *cmd = commands->items[i];
+      if (!cmd || cmd->type != J_OBJ) continue;
+      const jval_t *seq = json_obj_get(cmd, "seq");
+      if (seq && seq->type == J_NUM && (long)seq->num > p->app->max_commandno) {
+        p->app->max_commandno = (long)seq->num;
+      }
+      slot_t *s = take_free_slot(p);
+      if (!s) {
+        log_warn("commands: no free slot for seq=%ld — left to the server timeout", seq ? (long)seq->num : 0);
+        continue;
+      }
+      p->ticks_without_commands = 0;
+      note_seen(p);
+      p->backoff_ms = 0;
+      slot_start_command(s, cmd);
+      started++;
     }
   }
-  json_free(root);
+
+  if (started > 0) {
+    send_state(p);
+    start_fetch_if_idle(p);
+    return;
+  }
+  send_state(p);
+  if (p->wake_pending) {
+    p->wake_pending = 0;
+    start_fetch_if_idle(p);
+  }
 }
 
 static void do_fetch(proto_t *p) {
   if (p->stopped || p->fetching || !p->announced) return;
+  int free_slots = count_free_slots(p);
+  if (free_slots < 1) return;
+  if (free_slots > 32) free_slots = 32;
   char url[1024];
   char query[256];
   if (p->app->epoch_known) {
     snprintf(query, sizeof(query), "/v1/commands?limit=%d&epoch=%ld&client_epoch=%ld&max_commandno=%ld",
-             CMD_LIMIT, p->app->epoch, p->app->client_epoch, p->app->max_commandno);
+             free_slots, p->app->epoch, p->app->client_epoch, p->app->max_commandno);
   } else {
     snprintf(query, sizeof(query), "/v1/commands?limit=%d&client_epoch=%ld&max_commandno=%ld",
-             CMD_LIMIT, p->app->client_epoch, p->app->max_commandno);
+             free_slots, p->app->client_epoch, p->app->max_commandno);
   }
   url_join(url, sizeof(url), p->app->cfg.server, query);
   p->fetching = 1;
-  p->fetch_req = curlu_http(p->net, "GET", url, p->app->cfg.token, NULL, NULL, 0,
-                            on_fetch_response, p);
-  if (!p->fetch_req) {
+  if (!curlu_http(p->net, "GET", url, p->app->cfg.token, NULL, NULL, 0, on_fetch_response, p)) {
     p->fetching = 0;
     log_warn("commands: cannot start the request");
     schedule_retry(p, 1000);
@@ -891,7 +995,8 @@ static void do_fetch(proto_t *p) {
 }
 
 static void start_fetch_if_idle(proto_t *p) {
-  if (p->stopped || p->fetching || p->exec || !p->announced) return;
+  if (p->stopped || p->fetching || !p->announced) return;
+  if (count_free_slots(p) < 1) return;
   p->wake_pending = 0;
   do_fetch(p);
 }
@@ -906,7 +1011,34 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   }
   p->app = app;
   p->loop = loop;
-  if (curlu_init(&p->net, loop, err, errsz) != 0) {
+  int slots = app->cfg.max_concurrent > 0 ? app->cfg.max_concurrent : 5;
+  int arena_bytes = app->cfg.arena_bytes > 0 ? app->cfg.arena_bytes : 1024 * 1024;
+  app->commands_slots = slots;
+  if (!arena_init(&p->scratch, SCRATCH_BYTES)) {
+    snprintf(err, errsz, "cannot allocate the scratch arena");
+    free(p);
+    return -1;
+  }
+  p->slot_count = slots;
+  p->slots = calloc((size_t)slots, sizeof(slot_t));
+  if (!p->slots) {
+    snprintf(err, errsz, "out of memory");
+    arena_destroy(&p->scratch);
+    free(p);
+    return -1;
+  }
+  for (int i = 0; i < slots; i++) {
+    p->slots[i].p = p;
+    p->slots[i].state = SLOT_FREE;
+    if (!arena_init(&p->slots[i].arena, (size_t)arena_bytes)) {
+      snprintf(err, errsz, "cannot allocate the command arena");
+      free(p->slots);
+      arena_destroy(&p->scratch);
+      free(p);
+      return -1;
+    }
+  }
+  if (curlu_init(&p->net, loop, slots + 4, RESPONSE_BYTES, err, errsz) != 0) {
     free(p);
     return -1;
   }
@@ -929,6 +1061,11 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
 void proto_final_free(proto_t *p) {
   if (!p) return;
   curlu_close(p->net);
+  if (p->slots) {
+    for (int i = 0; i < p->slot_count; i++) arena_destroy(&p->slots[i].arena);
+    free(p->slots);
+  }
+  arena_destroy(&p->scratch);
   free(p);
 }
 
@@ -947,7 +1084,10 @@ void proto_stop(proto_t *p) {
     p->ws_closing = 1;
     curlu_ws_close(ws);
   }
-  if (p->exec && !p->exec->proc_exited) {
-    uv_process_kill(&p->exec->proc, SIGTERM);
+  for (int i = 0; i < p->slot_count; i++) {
+    slot_t *s = &p->slots[i];
+    /* only a spawned, still-running child has a pid; an unused slot's pid is 0
+       and kill(0, SIGTERM) would hit the whole process group */
+    if (s->proc_open && !s->proc_exited) uv_process_kill(&s->proc, SIGTERM);
   }
 }

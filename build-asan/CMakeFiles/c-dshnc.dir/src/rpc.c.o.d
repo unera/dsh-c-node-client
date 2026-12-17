@@ -26,6 +26,7 @@ CMakeFiles/c-dshnc.dir/src/rpc.c.o: \
  /usr/include/x86_64-linux-gnu/bits/types/locale_t.h \
  /usr/include/x86_64-linux-gnu/bits/types/__locale_t.h \
  /home/dsh/work/ai/src/c-dshnc/src/json.h \
+ /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h \
  /home/dsh/work/ai/src/c-dshnc/src/http.h /usr/include/uv.h \
  /usr/include/uv/errno.h /usr/include/errno.h \

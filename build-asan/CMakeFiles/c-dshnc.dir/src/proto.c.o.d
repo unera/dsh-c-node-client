@@ -138,6 +138,7 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o: \
  /usr/include/uv/threadpool.h /usr/include/uv/linux.h \
  /home/dsh/work/ai/src/c-dshnc/src/app.h \
  /home/dsh/work/ai/src/c-dshnc/src/json.h \
+ /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h /usr/include/stdlib.h \
  /usr/include/x86_64-linux-gnu/bits/waitflags.h \
  /usr/include/x86_64-linux-gnu/bits/waitstatus.h /usr/include/alloca.h \
@@ -156,5 +157,4 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o: \
  /usr/include/x86_64-linux-gnu/curl/websockets.h \
  /usr/include/x86_64-linux-gnu/curl/mprintf.h \
  /usr/include/x86_64-linux-gnu/curl/typecheck-gcc.h \
- /home/dsh/work/ai/src/c-dshnc/src/log.h \
- /home/dsh/work/ai/src/c-dshnc/src/mem.h
+ /home/dsh/work/ai/src/c-dshnc/src/log.h

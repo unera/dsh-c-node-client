@@ -141,6 +141,7 @@ CMakeFiles/c-dshnc.dir/src/main.c.o: \
  /usr/include/uv/threadpool.h /usr/include/uv/linux.h \
  /home/dsh/work/ai/src/c-dshnc/src/app.h \
  /home/dsh/work/ai/src/c-dshnc/src/json.h \
+ /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h \
  /home/dsh/work/ai/src/c-dshnc/src/http.h \
  /home/dsh/work/ai/src/c-dshnc/src/rpc.h \

@@ -33,6 +33,8 @@ typedef struct config {
   char base[16];
   char approver[32];
   int max_concurrent;
+  int arena_bytes;             /* arena per command slot, default 1 MiB */
+  int control_slots;           /* control API connection slots, default 5 */
   int ping_interval;            /* seconds, 0 — off */
   int max_ping_interval_factor; /* stretch cap, 0 — no stretch */
 

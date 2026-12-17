@@ -152,7 +152,8 @@ CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: \
  /usr/include/x86_64-linux-gnu/bits/waitflags.h \
  /usr/include/x86_64-linux-gnu/bits/waitstatus.h /usr/include/alloca.h \
  /usr/include/x86_64-linux-gnu/bits/stdlib-float.h /usr/include/string.h \
- /usr/include/strings.h /home/dsh/work/ai/src/c-dshnc/src/json.h \
- /home/dsh/work/ai/src/c-dshnc/src/app.h \
+ /usr/include/strings.h /home/dsh/work/ai/src/c-dshnc/src/app.h \
+ /home/dsh/work/ai/src/c-dshnc/src/json.h \
+ /home/dsh/work/ai/src/c-dshnc/src/arena.h \
  /home/dsh/work/ai/src/c-dshnc/src/config.h \
  /home/dsh/work/ai/src/c-dshnc/src/mem.h

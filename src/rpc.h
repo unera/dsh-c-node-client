@@ -13,7 +13,7 @@
 #include "app.h"
 #include "http.h"
 
-typedef int (*rpc_fn_t)(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz);
+typedef int (*rpc_fn_t)(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz);
 
 void rpc_register(const char *name, const char *description, rpc_fn_t fn);
 /** Register the built-in methods (status, ping, rpc.list, ...). Call once. */
@@ -22,7 +22,9 @@ void rpc_register_builtins(void);
 void rpc_register_test_methods(void);
 
 /** The HTTP route: `/api/status` and `/rpc`. */
+/** Fill `out` (bound to `arena`) with the answer; returns the HTTP status. */
 int rpc_route(app_t *app, const char *method, const char *target,
-              const char *body, size_t body_len, jbuf_t *out, const char **content_type);
+              const char *body, size_t body_len, arena_t *arena,
+              jbuf_t *out, const char **content_type);
 
 #endif

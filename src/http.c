@@ -8,24 +8,19 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
-#include "mem.h"
 #endif
 
-#define MAX_REQUEST (4 * 1024 * 1024)
+#include "mem.h"
 
-typedef struct conn {
-  struct http_server *srv;
-  uv_stream_t *stream;      /* uv_tcp_t or uv_pipe_t, owned by this conn */
-  uv_write_t write_req;
-  uv_shutdown_t shutdown_req;
-  char *buf;
-  size_t len;
-  size_t cap;
-  char *out;                /* response box, lives until conn_close */
-  size_t out_len;
-} conn_t;
+#define CONN_ARENA (64 * 1024)
+#define CONN_READ_CHUNK 4096
+#define EXTRA_WAITING 8
 
-struct http_server {
+enum { CONN_FREE = 0, CONN_WAITING, CONN_ACTIVE, CONN_CLOSING };
+
+typedef struct conn conn_t;
+
+typedef struct http_server {
   uv_loop_t *loop;
   app_t *app;
   http_handler_t *handler;
@@ -36,29 +31,36 @@ struct http_server {
   int closed;
   char address[512];
   char pipe_path[512];
+
+  int slots;            /* how many connections are served at once */
+  int active;
+  conn_t *conns;        /* the pool */
+  int conn_count;
+  conn_t *waiting;      /* FIFO of accepted connections waiting for a slot */
+  conn_t *waiting_tail;
+} http_server_t;
+
+struct conn {
+  http_server_t *srv;
+  int state;
+  union {
+    uv_pipe_t pipe;
+    uv_tcp_t tcp;
+  } h;
+  uv_stream_t *stream;
+  uv_write_t write_req;
+  int counted; /* contributes to srv->active */
+  arena_t arena;
+  char rbuf[CONN_READ_CHUNK]; /* read buffer, reused for every read of this conn */
+  char *req;                  /* accumulated request bytes, from the arena */
+  size_t req_len;
+  int req_cap;
+  jbuf_t out;                 /* the answer, from the arena */
+  conn_t *next;
 };
 
-static void on_alloc(uv_handle_t *handle, size_t suggested, uv_buf_t *buf);
-static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
-static void respond(conn_t *c, int code, const char *content_type, const char *body, size_t body_len);
-
-static void conn_free(conn_t *c) {
-  free(c->buf);
-  free(c->out);
-  free(c);
-}
-
-static void on_conn_close(uv_handle_t *handle) {
-  conn_t *c = handle->data;
-  /* the stream handle is allocated per connection, next to conn_t */
-  free(handle);
-  conn_free(c);
-}
-
-static void close_conn(conn_t *c) {
-  if (!c->stream) return;
-  uv_close((uv_handle_t *)c->stream, on_conn_close);
-}
+static void start_conn_read(conn_t *c);
+static void accept_next_waiting(http_server_t *srv);
 
 /* ── request parsing ─────────────────────────────────────────────────── */
 
@@ -67,7 +69,7 @@ typedef struct {
   char target[2048];
   char authorization[512];
   size_t content_length;
-  size_t header_end;   /* offset of the body in the buffer */
+  size_t header_end;
 } parsed_t;
 
 static int ci_equal(const char *a, const char *b, size_t n) {
@@ -104,21 +106,15 @@ static int header_value(const char *headers, size_t len, const char *name, char 
 static const char *find_headers_end(const char *buf, size_t len) {
   if (len < 4) return NULL;
   for (size_t i = 0; i + 4 <= len; i++) {
-    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') {
-      return buf + i;
-    }
+    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n') return buf + i;
   }
   return NULL;
 }
 
-/**
- * Parse what has arrived. Returns 1 when the whole request (headers and body)
- * is here, 0 when more is needed, -1 when the request is malformed.
- */
 static int parse_request(const char *buf, size_t len, parsed_t *out, int *too_large) {
   const char *end = find_headers_end(buf, len);
   if (!end) {
-    if (len > 64 * 1024) *too_large = 1;
+    if (len > 16 * 1024) *too_large = 1;
     return 0;
   }
   size_t header_len = (size_t)(end - buf);
@@ -127,7 +123,6 @@ static int parse_request(const char *buf, size_t len, parsed_t *out, int *too_la
   const char *line_end = memchr(buf, '\r', header_len);
   if (!line_end) return -1;
   size_t line_len = (size_t)(line_end - buf);
-  /* METHOD SP TARGET SP HTTP/1.x */
   const char *sp1 = memchr(buf, ' ', line_len);
   if (!sp1) return -1;
   const char *sp2 = memchr(sp1 + 1, ' ', (size_t)(line_end - (sp1 + 1)));
@@ -150,7 +145,7 @@ static int parse_request(const char *buf, size_t len, parsed_t *out, int *too_la
     unsigned long v = strtoul(cl, &e, 10);
     if (e == cl) return -1;
     out->content_length = (size_t)v;
-    if (out->content_length > MAX_REQUEST) {
+    if (out->content_length > CONN_ARENA / 2) {
       *too_large = 1;
       return -1;
     }
@@ -173,98 +168,136 @@ static const char *reason_of(int code) {
   }
 }
 
-/* ── writing the answer ──────────────────────────────────────────────── */
+/* ── connections ─────────────────────────────────────────────────────── */
+
+static void on_conn_close(uv_handle_t *h);
+
+static void conn_close(conn_t *c) {
+  if (c->state == CONN_CLOSING || c->state == CONN_FREE) return;
+  c->state = CONN_CLOSING;
+  uv_read_stop(c->stream);
+  uv_close((uv_handle_t *)c->stream, on_conn_close);
+}
 
 static void on_write_done(uv_write_t *req, int status) {
-  (void)status;
   conn_t *c = req->data;
-  close_conn(c);
+  (void)status;
+  if (c->state == CONN_CLOSING) {
+    uv_close((uv_handle_t *)c->stream, on_conn_close);
+  }
+
 }
 
 static void respond(conn_t *c, int code, const char *content_type, const char *body, size_t body_len) {
-  jbuf_t out;
-  jb_init(&out);
-  jb_printf(&out, "HTTP/1.1 %d %s\r\n", code, reason_of(code));
-  jb_printf(&out, "Content-Type: %s\r\n", content_type);
-  jb_printf(&out, "Content-Length: %zu\r\n", body_len);
-  jb_puts(&out, "Connection: close\r\n\r\n");
-  if (body_len && body) {
-    size_t need = out.len + body_len;
-    if (need + 1 > out.cap) {
-      size_t cap = out.cap ? out.cap : 256;
-      while (cap < need + 1) cap *= 2;
-      char *next = realloc(out.data, cap);
-      if (next) {
-        out.data = next;
-        out.cap = cap;
-      }
-    }
-    if (out.data && out.cap >= need + 1) {
-      memcpy(out.data + out.len, body, body_len);
-      out.len = need;
-      out.data[out.len] = '\0';
-    }
-  }
-  if (!out.data) {
-    close_conn(c);
+  jbuf_t full;
+  jb_init_arena(&full, &c->arena, 512 + body_len + 64);
+  if (full.oom) {
+    conn_close(c);
     return;
   }
-
-  uv_read_stop(c->stream);
-  free(c->out);
-  c->out = out.data;
-  c->out_len = out.len;
-
-  uv_buf_t wb = uv_buf_init(c->out, (unsigned int)c->out_len);
-  c->write_req.data = c;
-  if (uv_write(&c->write_req, c->stream, &wb, 1, on_write_done) < 0) {
-    close_conn(c);
+  jb_printf(&full, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+            code, reason_of(code), content_type, body_len);
+  if (body_len && body) {
+    jb_putc(&full, '\0');
+    full.len--;
+    size_t need = full.len + body_len;
+    if (need + 1 > full.cap) {
+      conn_close(c);
+      return;
+    }
+    memcpy(full.data + full.len, body, body_len);
+    full.len = need;
+    full.data[full.len] = '\0';
   }
+  uv_read_stop(c->stream);
+  uv_buf_t wb = uv_buf_init(full.data, (unsigned int)full.len);
+  c->write_req.data = c;
+  if (uv_write(&c->write_req, c->stream, &wb, 1, on_write_done) != 0) {
+    conn_close(c);
+    return;
+  }
+  /* the write owns the buffer now; the arena stays intact until the
+     connection is closed, and the slot is reused only after that */
+  c->state = CONN_CLOSING;
+}
+
+static void conn_free_slot(conn_t *c) {
+  arena_reset(&c->arena);
+  c->req = NULL;
+  c->req_len = 0;
+  c->req_cap = 0;
+  c->out.data = NULL;
+  c->out.len = 0;
+  c->out.cap = 0;
+  c->out.oom = 0;
+  c->state = CONN_FREE;
+}
+
+static void on_conn_close(uv_handle_t *h) {
+  conn_t *c = h->data;
+  http_server_t *srv = c->srv;
+  if (c->counted) {
+    srv->active--;
+    c->counted = 0;
+  }
+  conn_free_slot(c);
+  if (!srv->closed) accept_next_waiting(srv);
+}
+
+static void on_alloc(uv_handle_t *handle, size_t suggested, uv_buf_t *buf) {
+  conn_t *c = handle->data;
+  (void)suggested;
+  buf->base = c->rbuf;
+  buf->len = sizeof(c->rbuf);
+}
+
+static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
+
+static void start_conn_read(conn_t *c) {
+  uv_read_start(c->stream, on_alloc, on_read);
 }
 
 static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
   conn_t *c = stream->data;
-  if (nread < 0) {
-    free(buf->base);
-    close_conn(c);
+  if (nread <= 0) {
+    if (nread < 0) conn_close(c);
     return;
   }
-  if (nread == 0) {
-    free(buf->base);
-    return;
-  }
-  if (c->len + (size_t)nread > MAX_REQUEST) {
-    free(buf->base);
-    respond(c, 413, "application/json", "{\"code\":\"too_large\",\"message\":\"request too large\"}", 48);
-    return;
-  }
-  if (c->len + (size_t)nread + 1 > c->cap) {
-    size_t cap = c->cap ? c->cap : 4096;
-    while (cap < c->len + (size_t)nread + 1) cap *= 2;
-    char *next = realloc(c->buf, cap);
+  if (c->req_len + (size_t)nread + 1 > (size_t)c->req_cap) {
+    size_t cap = (size_t)c->req_cap ? (size_t)c->req_cap : 2048;
+    while (cap < c->req_len + (size_t)nread + 1) cap *= 2;
+    char *next = arena_alloc(&c->arena, cap);
     if (!next) {
-      free(buf->base);
-      close_conn(c);
+      {
+        static const char m[] = "{\"code\":\"too_large\",\"message\":\"request does not fit the connection arena\"}";
+        respond(c, 413, "application/json; charset=utf-8", m, strlen(m));
+      }
       return;
     }
-    c->buf = next;
-    c->cap = cap;
+    if (c->req_len) memcpy(next, c->req, c->req_len);
+    c->req = next;
+    c->req_cap = (int)cap;
   }
-  memcpy(c->buf + c->len, buf->base, (size_t)nread);
-  c->len += (size_t)nread;
-  c->buf[c->len] = '\0';
-  free(buf->base);
+  memcpy(c->req + c->req_len, buf->base, (size_t)nread);
+  c->req_len += (size_t)nread;
+  c->req[c->req_len] = '\0';
 
   parsed_t req;
   int too_large = 0;
-  int r = parse_request(c->buf, c->len, &req, &too_large);
+  int r = parse_request(c->req, c->req_len, &req, &too_large);
   if (r == 0) return;
   if (r < 0) {
-    if (too_large) respond(c, 413, "application/json", "{\"code\":\"too_large\",\"message\":\"request too large\"}", 48);
-    else respond(c, 400, "application/json", "{\"code\":\"bad_request\",\"message\":\"malformed request\"}", 49);
+    if (too_large) {
+      static const char m[] = "{\"code\":\"too_large\",\"message\":\"request too large\"}";
+      respond(c, 413, "application/json; charset=utf-8", m, strlen(m));
+    } else {
+      static const char m[] = "{\"code\":\"bad_request\",\"message\":\"malformed request\"}";
+      respond(c, 400, "application/json; charset=utf-8", m, strlen(m));
+    }
     return;
   }
-  const char *body = c->buf + req.header_end;
+
+  const char *body = c->req + req.header_end;
   size_t body_len = req.content_length;
 
   http_server_t *srv = c->srv;
@@ -273,11 +306,8 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     char expected[600];
     snprintf(expected, sizeof(expected), "Bearer %s", need);
     if (strcmp(req.authorization, expected) != 0) {
-      jbuf_t denied;
-      jb_init(&denied);
-      jb_puts(&denied, "{\"code\":\"unauthorized\",\"message\":\"Authorization: Bearer <controlToken> is required\"}");
-      respond(c, 401, "application/json; charset=utf-8", denied.data, denied.len);
-      jb_free(&denied);
+      static const char m[] = "{\"code\":\"unauthorized\",\"message\":\"Authorization: Bearer <controlToken> is required\"}";
+      respond(c, 401, "application/json; charset=utf-8", m, strlen(m));
       return;
     }
   }
@@ -286,7 +316,7 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
   jb_init(&out);
   const char *ctype = "application/json; charset=utf-8";
   int code = srv && srv->app && srv->handler && srv->handler->route
-    ? srv->handler->route(srv->app, req.method, req.target, body, body_len, &out, &ctype)
+    ? srv->handler->route(srv->app, req.method, req.target, body, body_len, &c->arena, &out, &ctype)
     : 500;
   if (code <= 0) {
     code = 500;
@@ -294,53 +324,61 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
     jb_puts(&out, "{\"code\":\"internal\",\"message\":\"no route\"}");
   }
   respond(c, code, ctype, out.data ? out.data : "", out.len);
-  jb_free(&out);
-}
-
-static void on_alloc(uv_handle_t *handle, size_t suggested, uv_buf_t *buf) {
-  (void)handle;
-  (void)suggested;
-  buf->base = malloc(4096);
-  buf->len = buf->base ? 4096 : 0;
 }
 
 static void on_connection(uv_stream_t *server_stream, int status) {
   if (status < 0) return;
   http_server_t *srv = server_stream->data;
-  conn_t *c = calloc(1, sizeof(*c));
-  if (!c) return;
-  uv_stream_t *stream;
-  if (srv->is_pipe) {
-    uv_pipe_t *p = malloc(sizeof(*p));
-    if (!p) {
-      free(c);
-      return;
+  conn_t *c = NULL;
+  for (int i = 0; i < srv->conn_count; i++) {
+    if (srv->conns[i].state == CONN_FREE) {
+      c = &srv->conns[i];
+      break;
     }
-    uv_pipe_init(srv->loop, p, 0);
-    stream = (uv_stream_t *)p;
-  } else {
-    uv_tcp_t *t = malloc(sizeof(*t));
-    if (!t) {
-      free(c);
-      return;
-    }
-    uv_tcp_init(srv->loop, t);
-    stream = (uv_stream_t *)t;
   }
+  if (!c) return; /* the pool is full: the connection stays in the backlog */
   c->srv = srv;
-  c->stream = stream;
-  stream->data = c;
-  if (uv_accept(server_stream, stream) != 0) {
-    uv_close((uv_handle_t *)stream, on_conn_close);
+  c->stream = (uv_stream_t *)&c->h;
+  if (srv->is_pipe) {
+    uv_pipe_init(srv->loop, &c->h.pipe, 0);
+  } else {
+    uv_tcp_init(srv->loop, &c->h.tcp);
+  }
+  c->stream->data = c;
+  if (uv_accept(server_stream, c->stream) != 0) {
+    uv_close((uv_handle_t *)c->stream, on_conn_close);
+    c->state = CONN_CLOSING;
     return;
   }
-  uv_read_start(stream, on_alloc, on_read);
+  srv->active++;
+  c->counted = 1;
+  if (srv->active <= srv->slots) {
+    c->state = CONN_ACTIVE;
+    start_conn_read(c);
+    return;
+  }
+  /* no free slot: the connection waits, accepted but not read */
+  c->state = CONN_WAITING;
+  c->next = NULL;
+  if (srv->waiting_tail) srv->waiting_tail->next = c;
+  else srv->waiting = c;
+  srv->waiting_tail = c;
+}
+
+static void accept_next_waiting(http_server_t *srv) {
+  if (!srv->waiting || srv->active >= srv->slots) return;
+  conn_t *c = srv->waiting;
+  srv->waiting = c->next;
+  if (!srv->waiting) srv->waiting_tail = NULL;
+  c->next = NULL;
+  c->state = CONN_ACTIVE;
+  start_conn_read(c);
 }
 
 /* ── server lifecycle ────────────────────────────────────────────────── */
 
 int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handler_t *handler,
-                      http_server_t **out, char *err, size_t errsz) {
+                      int slots, http_server_t **out, char *err, size_t errsz) {
   http_server_t *srv = calloc(1, sizeof(*srv));
   if (!srv) {
     snprintf(err, errsz, "out of memory");
@@ -349,11 +387,30 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
   srv->loop = loop;
   srv->app = app;
   srv->handler = handler;
+  if (slots < 1) slots = 1;
+  if (slots > 512) slots = 512;
+  srv->slots = slots;
+  srv->conn_count = slots + EXTRA_WAITING;
+  srv->conns = calloc((size_t)srv->conn_count, sizeof(conn_t));
+  if (!srv->conns) {
+    snprintf(err, errsz, "out of memory");
+    free(srv);
+    return -1;
+  }
+  for (int i = 0; i < srv->conn_count; i++) {
+    if (!arena_init(&srv->conns[i].arena, CONN_ARENA)) {
+      snprintf(err, errsz, "out of memory");
+      free(srv->conns);
+      free(srv);
+      return -1;
+    }
+  }
   uv_stream_t *stream;
 
   if (strncmp(spec, "unix:", 5) == 0) {
 #ifdef _WIN32
     snprintf(err, errsz, "unix sockets are not supported here: use tcp:127.0.0.1:PORT");
+    free(srv->conns);
     free(srv);
     return -1;
 #else
@@ -364,9 +421,7 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
       return -1;
     }
     srv->is_pipe = 1;
-#ifndef _WIN32
     unlink(path);
-#endif
     uv_pipe_init(loop, &srv->pipe, 0);
     snprintf(srv->pipe_path, sizeof(srv->pipe_path), "%s", path);
     int r = uv_pipe_bind(&srv->pipe, path);
@@ -375,10 +430,7 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
       free(srv);
       return -1;
     }
-#ifndef _WIN32
-    /* the socket belongs to its owner only: the same idea as 0600 on credentials */
     chmod(path, 0600);
-#endif
     snprintf(srv->address, sizeof(srv->address), "unix:%s", path);
     stream = (uv_stream_t *)&srv->pipe;
 #endif

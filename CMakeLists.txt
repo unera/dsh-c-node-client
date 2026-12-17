@@ -48,6 +48,7 @@ add_executable(c-dshnc
   src/optparse_impl.c
   src/log.c
   src/mem.c
+  src/arena.c
   src/curl_uv.c
   src/proto.c
 )

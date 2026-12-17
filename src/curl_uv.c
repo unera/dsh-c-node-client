@@ -1,71 +1,87 @@
+/**
+ * The transport: libcurl's multi interface driven by the libuv loop, plus the
+ * WebSocket over a connect-only easy handle.
+ *
+ * The client's own memory is allocated once at init: a fixed pool of request
+ * contexts, each with its own response buffer, and reusable easy handles.
+ * Request bodies are NOT copied: the caller's buffer must stay alive until the
+ * callback returns (an arena or a static string — both are fine).
+ */
 #include "curl_uv.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include "json.h"
 #include "app.h"
 #include "mem.h"
 
 #define MAGIC 0x5c0ffee
 
-/* ── shared plumbing ─────────────────────────────────────────────────── */
-
 struct sockctx;
+
+typedef struct xfer {
+  int magic;
+  int kind; /* 1 — HTTP, 2 — WebSocket */
+  int in_use;
+  struct curlu *c;
+  CURL *easy;
+  struct curl_slist *headers;
+  char *resp;          /* fixed response buffer of the pool entry */
+  size_t resp_cap;
+  size_t resp_len;
+  long status;
+  char error[CURL_ERROR_SIZE];
+  curlu_http_cb cb;
+  void *ud;
+  int done;
+} xfer_t;
+
+typedef struct wsctx wsctx_t;
 
 struct curlu {
   uv_loop_t *loop;
   CURLM *multi;
   uv_timer_t timer;
   int timer_started;
-  /* the sockets curl asked us to watch: kept by file descriptor */
   struct sockctx *socks;
+  xfer_t *xfers;
+  int xfer_count;
+  int resp_cap;
 };
 
 struct sockctx {
   struct curlu *c;
   curl_socket_t fd;
   uv_poll_t poll;
-  int used;
+  int inited;   /* the uv_poll handle was initialized on this fd */
+  int polling;
   struct sockctx *next;
 };
+
+/* ── libuv glue ──────────────────────────────────────────────────────── */
 
 static void process_messages(curlu_t *c);
 static void multi_tick(curlu_t *c, curl_socket_t fd, int events);
 
+/* One uv_poll per file descriptor, kept for the whole life of the client: a
+   descriptor number comes back, and so does its poll handle — no allocation per
+   curl socket notification. */
 static struct sockctx *find_sock(struct curlu *c, curl_socket_t fd) {
   for (struct sockctx *s = c->socks; s; s = s->next) {
-    if (s->used && s->fd == fd) return s;
+    if (s->fd == fd) return s;
   }
   return NULL;
 }
 
-static void on_poll_close(uv_handle_t *h) {
-  struct sockctx *s = h->data;
-  if (!s) return;
-  struct curlu *c = s->c;
-  if (c) {
-    struct sockctx **pp = &c->socks;
-    while (*pp) {
-      if (*pp == s) {
-        *pp = s->next;
-        break;
-      }
-      pp = &(*pp)->next;
-    }
-  }
-  free(s);
-}
-
 static void sock_poll_cb(uv_poll_t *poll, int status, int events) {
   struct sockctx *s = poll->data;
-  if (!s || !s->used) return;
-  int cev = 0;
+  if (!s || !s->polling) return;
   if (status < 0) {
     multi_tick(s->c, s->fd, CURL_CSELECT_ERR);
     return;
   }
+  int cev = 0;
   if (events & UV_READABLE) cev |= CURL_CSELECT_IN;
   if (events & UV_WRITABLE) cev |= CURL_CSELECT_OUT;
   multi_tick(s->c, s->fd, cev);
@@ -73,14 +89,15 @@ static void sock_poll_cb(uv_poll_t *poll, int status, int events) {
 
 static int socket_cb(CURL *easy, curl_socket_t fd, int what, void *userp, void *socketp) {
   (void)easy;
+  (void)socketp;
   curlu_t *c = userp;
-  struct sockctx *s = socketp;
+  struct sockctx *s = find_sock(c, fd);
   if (what == CURL_POLL_REMOVE) {
     if (s) {
       uv_poll_stop(&s->poll);
-      uv_close((uv_handle_t *)&s->poll, on_poll_close);
-      curl_multi_assign(c->multi, fd, NULL);
+      s->polling = 0;
     }
+    curl_multi_assign(c->multi, fd, NULL);
     return 0;
   }
   if (!s) {
@@ -88,19 +105,23 @@ static int socket_cb(CURL *easy, curl_socket_t fd, int what, void *userp, void *
     if (!s) return -1;
     s->c = c;
     s->fd = fd;
-    s->used = 1;
     s->next = c->socks;
     c->socks = s;
     uv_poll_init_socket(c->loop, &s->poll, fd);
     s->poll.data = s;
-    curl_multi_assign(c->multi, fd, s);
+    s->inited = 1;
   }
   int events = 0;
   if (what == CURL_POLL_IN) events = UV_READABLE;
   else if (what == CURL_POLL_OUT) events = UV_WRITABLE;
   else if (what == CURL_POLL_INOUT) events = UV_READABLE | UV_WRITABLE;
-  if (events) uv_poll_start(&s->poll, events, sock_poll_cb);
-  else uv_poll_stop(&s->poll);
+  if (events) {
+    uv_poll_start(&s->poll, events, sock_poll_cb);
+    s->polling = 1;
+  } else {
+    uv_poll_stop(&s->poll);
+    s->polling = 0;
+  }
   return 0;
 }
 
@@ -129,65 +150,42 @@ static void on_timer(uv_timer_t *timer) {
 static void multi_tick(curlu_t *c, curl_socket_t fd, int events) {
   int running = 0;
   CURLMcode mc = curl_multi_socket_action(c->multi, fd, events, &running);
-  if (mc != CURLM_OK) {
-    log_warn("curl_multi_socket_action: %s", curl_multi_strerror(mc));
-  }
+  if (mc != CURLM_OK) log_warn("curl_multi_socket_action: %s", curl_multi_strerror(mc));
   process_messages(c);
 }
 
 /* ── HTTP requests ───────────────────────────────────────────────────── */
 
-typedef struct xfer {
-  int magic;
-  int kind; /* 1 — HTTP, 2 — WebSocket connect */
-  curlu_t *c;
-  CURL *easy;
-  struct curl_slist *headers;
-  jbuf_t body;
-  long status;
-  char error[CURL_ERROR_SIZE];
-  curlu_http_cb cb;
-  void *ud;
-  int done;
-  char *postbody;
-} xfer_t;
-
-static int write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   xfer_t *x = userdata;
   size_t n = size * nmemb;
-  /* append raw bytes */
-  if (x->body.len + n + 1 > x->body.cap) {
-    size_t cap = x->body.cap ? x->body.cap : 1024;
-    while (cap < x->body.len + n + 1) cap *= 2;
-    char *next = realloc(x->body.data, cap);
-    if (!next) return 0;
-    x->body.data = next;
-    x->body.cap = cap;
+  if (n > x->resp_cap - x->resp_len) {
+    snprintf(x->error, sizeof(x->error), "response does not fit into %d bytes", (int)x->resp_cap);
+    return 0; /* curl aborts the transfer with a write error */
   }
-  memcpy(x->body.data + x->body.len, ptr, n);
-  x->body.len += n;
-  x->body.data[x->body.len] = '\0';
-  return (int)n;
+  memcpy(x->resp + x->resp_len, ptr, n);
+  x->resp_len += n;
+  x->resp[x->resp_len] = '\0';
+  return n;
 }
 
-static void xfer_release(xfer_t *x) {
-  if (x->easy) {
-    curl_multi_remove_handle(x->c->multi, x->easy);
-    curl_easy_cleanup(x->easy);
-    x->easy = NULL;
-  }
+static void xfer_reset(xfer_t *x) {
+  if (x->easy) curl_easy_reset(x->easy);
   curl_slist_free_all(x->headers);
   x->headers = NULL;
-  jb_free(&x->body);
-  free(x->postbody);
-  x->postbody = NULL;
-  x->magic = 0;
-  free(x);
+  x->done = 0;
+  x->resp_len = 0;
+  x->resp[0] = '\0';
+  x->status = 0;
+  x->error[0] = '\0';
+  x->cb = NULL;
+  x->ud = NULL;
 }
 
 static void finish_http(xfer_t *x, CURLcode rc) {
   if (x->done) return;
   x->done = 1;
+  if (x->easy) curl_multi_remove_handle(x->c->multi, x->easy);
   const char *error = NULL;
   if (rc != CURLE_OK) {
     if (!x->error[0]) snprintf(x->error, sizeof(x->error), "%s", curl_easy_strerror(rc));
@@ -197,40 +195,37 @@ static void finish_http(xfer_t *x, CURLcode rc) {
     curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
     x->status = code;
   }
-  if (x->cb) {
-    x->cb((curlu_req_t *)x, error ? 0 : x->status, x->body.data ? x->body.data : "", x->body.len, error, x->ud);
+  if (x->cb) x->cb((curlu_req_t *)x, error ? 0 : x->status, x->resp, x->resp_len, error, x->ud);
+  x->in_use = 0;
+  x->cb = NULL;
+  x->ud = NULL;
+}
+
+static xfer_t *take_xfer(curlu_t *c) {
+  for (int i = 0; i < c->xfer_count; i++) {
+    if (!c->xfers[i].in_use) return &c->xfers[i];
   }
-  xfer_release(x);
+  return NULL;
 }
 
 curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const char *token,
                         const char *content_type, const char *body, size_t body_len,
                         curlu_http_cb cb, void *ud) {
-  xfer_t *x = calloc(1, sizeof(*x));
-  if (!x) return NULL;
-  x->magic = MAGIC;
-  x->kind = 1;
+  if (body_len && !body) body_len = 0;
+  xfer_t *x = take_xfer(c);
+  if (!x) {
+    log_warn("http: no free request slot (%d in use)", c->xfer_count);
+    return NULL;
+  }
+  xfer_reset(x);
+  x->in_use = 1;
   x->c = c;
   x->cb = cb;
   x->ud = ud;
-  jb_init(&x->body);
-  x->error[0] = '\0';
-
-  x->easy = curl_easy_init();
+  if (!x->easy) x->easy = curl_easy_init();
   if (!x->easy) {
-    free(x);
+    x->in_use = 0;
     return NULL;
-  }
-  if (body && body_len) {
-    x->postbody = malloc(body_len + 1);
-    if (!x->postbody) {
-      curl_easy_cleanup(x->easy);
-      free(x);
-      return NULL;
-    }
-    memcpy(x->postbody, body, body_len);
-    x->postbody[body_len] = '\0';
-    body = x->postbody;
   }
   curl_easy_setopt(x->easy, CURLOPT_URL, url);
   curl_easy_setopt(x->easy, CURLOPT_PRIVATE, x);
@@ -266,29 +261,27 @@ curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const c
   if (x->headers) curl_easy_setopt(x->easy, CURLOPT_HTTPHEADER, x->headers);
 
   if (curl_multi_add_handle(c->multi, x->easy) != CURLM_OK) {
-    curl_easy_cleanup(x->easy);
-    curl_slist_free_all(x->headers);
-    free(x->postbody);
-    free(x);
+    x->in_use = 0;
     return NULL;
   }
   multi_tick(c, CURL_SOCKET_TIMEOUT, 0);
   return (curlu_req_t *)x;
 }
 
-/* Cancel a request that has not completed yet. A finished request is freed by
-   the transport itself right after its callback returns. */
 void curlu_req_free(curlu_req_t *req) {
   if (!req) return;
   xfer_t *x = (xfer_t *)req;
   if (x->magic != MAGIC || x->kind != 1 || x->done) return;
   x->done = 1;
-  xfer_release(x);
+  if (x->easy) curl_multi_remove_handle(x->c->multi, x->easy);
+  x->in_use = 0;
+  x->cb = NULL;
+  x->ud = NULL;
 }
 
 /* ── WebSocket ───────────────────────────────────────────────────────── */
 
-struct curlu_ws {
+struct wsctx {
   int magic;
   int kind;
   curlu_t *c;
@@ -300,14 +293,18 @@ struct curlu_ws {
   int connected;
   int finished;
   int close_sent;
-  jbuf_t accum;
+  /* a frame is assembled here before it reaches the protocol: 64 KiB is far
+     more than any frame this protocol sends */
+  char accum[64 * 1024];
+  size_t accum_len;
+  size_t accum_cap;
   curlu_ws_open_cb on_open;
   curlu_ws_text_cb on_text;
   curlu_ws_close_cb on_close;
   void *ud;
 };
 
-static void ws_free(curlu_ws_t *ws) {
+static void ws_free(wsctx_t *ws) {
   if (ws->easy) {
     curl_multi_remove_handle(ws->c->multi, ws->easy);
     curl_easy_cleanup(ws->easy);
@@ -315,17 +312,16 @@ static void ws_free(curlu_ws_t *ws) {
   }
   curl_slist_free_all(ws->headers);
   ws->headers = NULL;
-  jb_free(&ws->accum);
   ws->magic = 0;
   free(ws);
 }
 
 static void on_ws_poll_close(uv_handle_t *h) {
-  curlu_ws_t *ws = h->data;
+  wsctx_t *ws = h->data;
   ws_free(ws);
 }
 
-static void ws_finish(curlu_ws_t *ws, int code, const char *reason) {
+static void ws_finish(wsctx_t *ws, int code, const char *reason) {
   if (!ws || ws->finished) return;
   ws->finished = 1;
   ws->connected = 0;
@@ -346,10 +342,9 @@ static void ws_finish(curlu_ws_t *ws, int code, const char *reason) {
 }
 
 static void ws_poll_cb(uv_poll_t *poll, int status, int events) {
-  curlu_ws_t *ws = poll->data;
+  wsctx_t *ws = poll->data;
   if (!ws || ws->finished) return;
   if (status < 0) {
-    log_warn("ws: socket error in poll");
     ws_finish(ws, 1006, "socket error");
     return;
   }
@@ -386,82 +381,26 @@ static void ws_poll_cb(uv_poll_t *poll, int status, int events) {
     if (flags & CURLWS_PONG) continue;
     if (flags & (CURLWS_TEXT | CURLWS_BINARY)) {
       if (flags & CURLWS_BINARY) continue;
-      if (ws->accum.len + n + 1 > ws->accum.cap) {
-        size_t cap = ws->accum.cap ? ws->accum.cap : 1024;
-        while (cap < ws->accum.len + n + 1) cap *= 2;
-        char *next = realloc(ws->accum.data, cap);
-        if (!next) continue;
-        ws->accum.data = next;
-        ws->accum.cap = cap;
+      if (ws->accum_len + n + 1 > sizeof(ws->accum)) {
+        log_warn("ws: frame larger than %zu bytes — dropped", sizeof(ws->accum));
+        ws->accum_len = 0;
+        continue;
       }
-      memcpy(ws->accum.data + ws->accum.len, buf, n);
-      ws->accum.len += n;
-      ws->accum.data[ws->accum.len] = '\0';
+      memcpy(ws->accum + ws->accum_len, buf, n);
+      ws->accum_len += n;
+      ws->accum[ws->accum_len] = '\0';
       if (!(flags & CURLWS_CONT)) {
-        if (ws->on_text) ws->on_text(ws->ud, ws->accum.data, ws->accum.len);
-        ws->accum.len = 0;
-        if (ws->accum.data) ws->accum.data[0] = '\0';
+        if (ws->on_text) ws->on_text(ws->ud, ws->accum, ws->accum_len);
+        ws->accum_len = 0;
       }
     }
   }
-}
-
-/**
- * All WS data arrives here, in the write callback: in the multi interface
- * libcurl delivers frames this way, with the frame description reachable
- * through curl_ws_meta().
- */
-static size_t ws_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
-  curlu_ws_t *ws = userdata;
-  size_t n = size * nmemb;
-  if (!ws || ws->finished) return n;
-  const struct curl_ws_frame *meta = curl_ws_meta(ws->easy);
-  if (!meta) return n;
-  unsigned flags = meta->flags;
-  if (flags & CURLWS_CLOSE) {
-    int code = 1000;
-    if (n >= 2) code = ((unsigned char)ptr[0] << 8) | (unsigned char)ptr[1];
-    char reason[256] = "";
-    if (n > 2) {
-      size_t rl = n - 2 < sizeof(reason) - 1 ? n - 2 : sizeof(reason) - 1;
-      memcpy(reason, ptr + 2, rl);
-      reason[rl] = '\0';
-    }
-    ws_finish(ws, code, reason);
-    return n;
-  }
-  if (flags & CURLWS_PING) {
-    size_t sent = 0;
-    curl_ws_send(ws->easy, ptr, n, &sent, 0, CURLWS_PONG);
-    return n;
-  }
-  if (flags & CURLWS_PONG) return n;
-  if (flags & (CURLWS_TEXT | CURLWS_BINARY)) {
-    if (flags & CURLWS_BINARY) return n;
-    if (ws->accum.len + n + 1 > ws->accum.cap) {
-      size_t cap = ws->accum.cap ? ws->accum.cap : 1024;
-      while (cap < ws->accum.len + n + 1) cap *= 2;
-      char *next = realloc(ws->accum.data, cap);
-      if (!next) return n;
-      ws->accum.data = next;
-      ws->accum.cap = cap;
-    }
-    memcpy(ws->accum.data + ws->accum.len, ptr, n);
-    ws->accum.len += n;
-    ws->accum.data[ws->accum.len] = '\0';
-    if (!(flags & CURLWS_CONT)) {
-      if (ws->on_text) ws->on_text(ws->ud, ws->accum.data, ws->accum.len);
-      ws->accum.len = 0;
-      if (ws->accum.data) ws->accum.data[0] = '\0';
-    }
-  }
-  return n;
 }
 
 curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
                           curlu_ws_open_cb on_open, curlu_ws_text_cb on_text,
                           curlu_ws_close_cb on_close, void *ud, char *err, size_t errsz) {
-  curlu_ws_t *ws = calloc(1, sizeof(*ws));
+  wsctx_t *ws = calloc(1, sizeof(*ws));
   if (!ws) {
     snprintf(err, errsz, "out of memory");
     return NULL;
@@ -473,7 +412,7 @@ curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
   ws->on_text = on_text;
   ws->on_close = on_close;
   ws->ud = ud;
-  jb_init(&ws->accum);
+  ws->accum_cap = sizeof(ws->accum);
 
   ws->easy = curl_easy_init();
   if (!ws->easy) {
@@ -486,8 +425,6 @@ curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
   curl_easy_setopt(ws->easy, CURLOPT_CONNECT_ONLY, 2L);
   curl_easy_setopt(ws->easy, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(ws->easy, CURLOPT_USERAGENT, "c-dshnc/" CDSHNC_VERSION);
-  curl_easy_setopt(ws->easy, CURLOPT_WRITEFUNCTION, ws_write_cb);
-  curl_easy_setopt(ws->easy, CURLOPT_WRITEDATA, ws);
   char proto[768];
   snprintf(proto, sizeof(proto), "Sec-WebSocket-Protocol: %s", token ? token : "");
   ws->headers = curl_slist_append(ws->headers, proto);
@@ -549,15 +486,13 @@ static void process_messages(curlu_t *c) {
     void *priv = NULL;
     curl_easy_getinfo(easy, CURLINFO_PRIVATE, &priv);
     if (!priv) continue;
-    int magic = *(int *)priv;
+    if (*(int *)priv != MAGIC) continue;
     int kind = *((int *)priv + 1);
-    if (magic != MAGIC) { log_debug("curl done: unknown private"); continue; }
-    log_debug("curl done: kind=%d result=%d", kind, (int)msg->data.result);
     if (kind == 1) {
       xfer_t *x = (xfer_t *)priv;
-      if (x->easy == easy) finish_http(x, msg->data.result);
+      if (x->in_use) finish_http(x, msg->data.result);
     } else if (kind == 2) {
-      curlu_ws_t *ws = (curlu_ws_t *)priv;
+      wsctx_t *ws = (wsctx_t *)priv;
       if (ws->finished) continue;
       if (msg->data.result == CURLE_OK) {
         if (!ws->connected) {
@@ -587,13 +522,16 @@ static void process_messages(curlu_t *c) {
 
 /* ── lifecycle ───────────────────────────────────────────────────────── */
 
-int curlu_init(curlu_t **out, uv_loop_t *loop, char *err, size_t errsz) {
+int curlu_init(curlu_t **out, uv_loop_t *loop, int max_requests, int resp_cap,
+               char *err, size_t errsz) {
   curlu_t *c = calloc(1, sizeof(*c));
   if (!c) {
     snprintf(err, errsz, "out of memory");
     return -1;
   }
   c->loop = loop;
+  if (max_requests < 2) max_requests = 2;
+  if (resp_cap < 4096) resp_cap = 4096;
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
     snprintf(err, errsz, "curl_global_init failed");
     free(c);
@@ -611,6 +549,27 @@ int curlu_init(curlu_t **out, uv_loop_t *loop, char *err, size_t errsz) {
   curl_multi_setopt(c->multi, CURLMOPT_TIMERDATA, c);
   uv_timer_init(loop, &c->timer);
   c->timer.data = c;
+
+  c->xfer_count = max_requests;
+  c->resp_cap = resp_cap;
+  c->xfers = calloc((size_t)max_requests, sizeof(*c->xfers));
+  if (!c->xfers) {
+    snprintf(err, errsz, "out of memory");
+    curl_multi_cleanup(c->multi);
+    free(c);
+    return -1;
+  }
+  for (int i = 0; i < max_requests; i++) {
+    xfer_t *x = &c->xfers[i];
+    x->magic = MAGIC;
+    x->kind = 1;
+    x->resp_cap = (size_t)resp_cap;
+    x->resp = calloc(1, (size_t)resp_cap);
+    if (!x->resp) {
+      snprintf(err, errsz, "out of memory");
+      return -1;
+    }
+  }
   *out = c;
   return 0;
 }
@@ -622,13 +581,27 @@ void curlu_close(curlu_t *c) {
   struct sockctx *s = c->socks;
   while (s) {
     struct sockctx *next = s->next;
-    if (s->used) {
-      uv_poll_stop(&s->poll);
-      uv_close((uv_handle_t *)&s->poll, on_poll_close);
-      s->used = 0;
+    if (s->inited) {
+      if (s->polling) uv_poll_stop(&s->poll);
+      uv_close((uv_handle_t *)&s->poll, NULL);
+      s->inited = 0;
+      s->polling = 0;
     }
+    free(s);
     s = next;
   }
+  c->socks = NULL;
+  for (int i = 0; i < c->xfer_count; i++) {
+    xfer_t *x = &c->xfers[i];
+    if (x->easy) {
+      curl_easy_cleanup(x->easy);
+      x->easy = NULL;
+    }
+    curl_slist_free_all(x->headers);
+    free(x->resp);
+    x->resp = NULL;
+  }
+  free(c->xfers);
   curl_multi_cleanup(c->multi);
   c->multi = NULL;
   curl_global_cleanup();

@@ -12,6 +12,7 @@ c-dshnc: \
   CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o \
   CMakeFiles/c-dshnc.dir/src/log.c.o \
   CMakeFiles/c-dshnc.dir/src/mem.c.o \
+  CMakeFiles/c-dshnc.dir/src/arena.c.o \
   CMakeFiles/c-dshnc.dir/src/curl_uv.c.o \
   CMakeFiles/c-dshnc.dir/src/proto.c.o \
   /usr/lib/x86_64-linux-gnu/libyaml.so \
@@ -99,6 +100,8 @@ CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o:
 CMakeFiles/c-dshnc.dir/src/log.c.o:
 
 CMakeFiles/c-dshnc.dir/src/mem.c.o:
+
+CMakeFiles/c-dshnc.dir/src/arena.c.o:
 
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o:
 

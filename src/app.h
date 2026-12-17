@@ -33,6 +33,8 @@ typedef struct app {
   long client_epoch;
   long max_commandno;
   int ws_connected;
+  int commands_running;
+  int commands_slots;
 } app_t;
 
 #endif

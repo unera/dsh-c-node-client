@@ -81,6 +81,8 @@ static void take_policy_rules(yaml_document_t *doc, const yaml_node_t *rules, co
   take_scalar(doc, rules, "approver", cfg->approver, sizeof(cfg->approver));
   take_scalar(doc, rules, "workdir", cfg->workdir, sizeof(cfg->workdir));
   cfg->max_concurrent = take_int(doc, rules, "maxConcurrent", cfg->max_concurrent);
+  cfg->arena_bytes = take_int(doc, rules, "arenaBytes", cfg->arena_bytes);
+  cfg->control_slots = take_int(doc, rules, "controlSlots", cfg->control_slots);
   cfg->ping_interval = take_int(doc, rules, "pingInterval", cfg->ping_interval);
   cfg->max_ping_interval_factor = take_int(doc, rules, "maxPingIntervalFactor", cfg->max_ping_interval_factor);
   if (!cfg->root_count) take_roots(doc, rules, cfg);
@@ -116,6 +118,8 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     take_scalar(&doc, root, "control", cfg->control, sizeof(cfg->control));
     take_scalar(&doc, root, "controlToken", cfg->control_token, sizeof(cfg->control_token));
     cfg->max_concurrent = take_int(&doc, root, "maxConcurrent", cfg->max_concurrent);
+    cfg->arena_bytes = take_int(&doc, root, "arenaBytes", cfg->arena_bytes);
+    cfg->control_slots = take_int(&doc, root, "controlSlots", cfg->control_slots);
     cfg->ping_interval = take_int(&doc, root, "pingInterval", cfg->ping_interval);
     cfg->max_ping_interval_factor = take_int(&doc, root, "maxPingIntervalFactor", cfg->max_ping_interval_factor);
     take_roots(&doc, root, cfg);
@@ -242,6 +246,8 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   copy_str(cfg->base, sizeof(cfg->base), "rw");
   copy_str(cfg->approver, sizeof(cfg->approver), "none");
   cfg->max_concurrent = 5;
+  cfg->arena_bytes = 1024 * 1024;
+  cfg->control_slots = 5;
   cfg->ping_interval = 0;
   cfg->max_ping_interval_factor = 0;
 

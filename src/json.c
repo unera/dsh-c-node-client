@@ -4,12 +4,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
 #include "mem.h"
 
 /* ── reader ─────────────────────────────────────────────────────────── */
 
-static void skip_ws(const char **p) {
-  while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
+typedef struct {
+  arena_t *a;
+  const char *p;
+  const char *err;
+} json_ctx_t;
+
+static void skip_ws(json_ctx_t *c) {
+  while (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r') c->p++;
 }
 
 static int hexval(char c) {
@@ -19,297 +26,328 @@ static int hexval(char c) {
   return -1;
 }
 
-static int read_hex4(const char **p) {
+static int read_hex4(json_ctx_t *c) {
   int value = 0;
   for (int i = 0; i < 4; i++) {
-    int d = hexval((*p)[i]);
+    int d = hexval(c->p[i]);
     if (d < 0) return -1;
     value = value * 16 + d;
   }
-  *p += 4;
+  c->p += 4;
   return value;
 }
 
-static void append_utf8(jbuf_t *b, unsigned cp) {
-  if (cp < 0x80) {
-    jb_putc(b, (char)cp);
-  } else if (cp < 0x800) {
-    jb_putc(b, (char)(0xC0 | (cp >> 6)));
-    jb_putc(b, (char)(0x80 | (cp & 0x3F)));
-  } else if (cp < 0x10000) {
-    jb_putc(b, (char)(0xE0 | (cp >> 12)));
-    jb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-    jb_putc(b, (char)(0x80 | (cp & 0x3F)));
-  } else {
-    jb_putc(b, (char)(0xF0 | (cp >> 18)));
-    jb_putc(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
-    jb_putc(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
-    jb_putc(b, (char)(0x80 | (cp & 0x3F)));
-  }
+static size_t utf8_len(unsigned cp) {
+  return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
 }
 
-static char *parse_string(const char **p, const char **err) {
-  if (**p != '"') {
-    *err = "expected a string";
-    return NULL;
+static char *utf8_put(char *out, unsigned cp) {
+  if (cp < 0x80) {
+    *out++ = (char)cp;
+  } else if (cp < 0x800) {
+    *out++ = (char)(0xC0 | (cp >> 6));
+    *out++ = (char)(0x80 | (cp & 0x3F));
+  } else if (cp < 0x10000) {
+    *out++ = (char)(0xE0 | (cp >> 12));
+    *out++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+    *out++ = (char)(0x80 | (cp & 0x3F));
+  } else {
+    *out++ = (char)(0xF0 | (cp >> 18));
+    *out++ = (char)(0x80 | ((cp >> 12) & 0x3F));
+    *out++ = (char)(0x80 | ((cp >> 6) & 0x3F));
+    *out++ = (char)(0x80 | (cp & 0x3F));
   }
-  (*p)++;
-  jbuf_t b;
-  jb_init(&b);
-  for (;;) {
-    char c = **p;
-    if (c == '\0') {
-      jb_free(&b);
+  return out;
+}
+
+/* Two passes: the first measures, the second writes — a string lands in the
+ * arena once, with no growing buffer and no copy. */
+static const char *scan_string(const char *q, size_t *out_len, const char **err) {
+  size_t len = 0;
+  while (*q != '"') {
+    char ch = *q;
+    if (ch == '\0') {
       *err = "unterminated string";
       return NULL;
     }
-    if (c == '"') {
-      (*p)++;
-      break;
+    if (ch != '\\') {
+      len++;
+      q++;
+      continue;
     }
-    if (c == '\\') {
-      (*p)++;
-      char e = **p;
-      if (e == '\0') {
-        jb_free(&b);
-        *err = "unterminated escape";
-        return NULL;
-      }
-      (*p)++;
-      switch (e) {
-        case '"': jb_putc(&b, '"'); break;
-        case '\\': jb_putc(&b, '\\'); break;
-        case '/': jb_putc(&b, '/'); break;
-        case 'b': jb_putc(&b, '\b'); break;
-        case 'f': jb_putc(&b, '\f'); break;
-        case 'n': jb_putc(&b, '\n'); break;
-        case 'r': jb_putc(&b, '\r'); break;
-        case 't': jb_putc(&b, '\t'); break;
-        case 'u': {
-          int cp = read_hex4(p);
-          if (cp < 0) {
-            jb_free(&b);
+    q++;
+    char e = *q;
+    if (e == '\0') {
+      *err = "unterminated escape";
+      return NULL;
+    }
+    switch (e) {
+      case '"': case '\\': case '/': case 'b': case 'f': case 'n': case 'r': case 't':
+        len++;
+        q++;
+        break;
+      case 'u': {
+        int h[4];
+        for (int i = 0; i < 4; i++) {
+          h[i] = hexval(q[1 + i]);
+          if (h[i] < 0) {
             *err = "bad \\u escape";
             return NULL;
           }
-          /* a surrogate pair is two escapes, not one */
-          if (cp >= 0xD800 && cp <= 0xDBFF && (*p)[0] == '\\' && (*p)[1] == 'u') {
-            const char *save = *p;
-            *p += 2;
-            int low = read_hex4(p);
+        }
+        unsigned cp = (unsigned)((h[0] << 12) | (h[1] << 8) | (h[2] << 4) | h[3]);
+        q += 5;
+        if (cp >= 0xD800 && cp <= 0xDBFF && q[0] == '\\' && q[1] == 'u') {
+          int l[4];
+          int ok = 1;
+          for (int i = 0; i < 4; i++) {
+            l[i] = hexval(q[2 + i]);
+            if (l[i] < 0) ok = 0;
+          }
+          if (ok) {
+            unsigned low = (unsigned)((l[0] << 12) | (l[1] << 8) | (l[2] << 4) | l[3]);
             if (low >= 0xDC00 && low <= 0xDFFF) {
               cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
-            } else {
-              *p = save;
+              q += 6;
             }
           }
-          append_utf8(&b, (unsigned)cp);
-          break;
         }
-        default:
-          jb_free(&b);
-          *err = "unknown escape";
-          return NULL;
+        len += utf8_len(cp);
+        break;
       }
-      continue;
+      default:
+        *err = "unknown escape";
+        return NULL;
     }
-    jb_putc(&b, c);
-    (*p)++;
   }
-  jb_putc(&b, '\0');
-  return b.data;
+  *out_len = len;
+  return q;
 }
 
-static jval_t *parse_value(const char **p, const char **err, int depth);
+static char *parse_string(json_ctx_t *c) {
+  if (*c->p != '"') {
+    c->err = "expected a string";
+    return NULL;
+  }
+  const char *q = c->p + 1;
+  size_t len = 0;
+  const char *close = scan_string(q, &len, &c->err);
+  if (!close) return NULL;
+  char *out = arena_alloc(c->a, len + 1);
+  if (!out) {
+    c->err = "arena is full";
+    return NULL;
+  }
+  char *w = out;
+  while (q < close) {
+    if (*q != '\\') {
+      *w++ = *q++;
+      continue;
+    }
+    q++;
+    char e = *q++;
+    switch (e) {
+      case '"': *w++ = '"'; break;
+      case '\\': *w++ = '\\'; break;
+      case '/': *w++ = '/'; break;
+      case 'b': *w++ = '\b'; break;
+      case 'f': *w++ = '\f'; break;
+      case 'n': *w++ = '\n'; break;
+      case 'r': *w++ = '\r'; break;
+      case 't': *w++ = '\t'; break;
+      case 'u': {
+        int h[4];
+        for (int i = 0; i < 4; i++) h[i] = hexval(q[i]);
+        q += 4;
+        unsigned cp = (unsigned)((h[0] << 12) | (h[1] << 8) | (h[2] << 4) | h[3]);
+        if (cp >= 0xD800 && cp <= 0xDBFF && q[0] == '\\' && q[1] == 'u') {
+          int l[4];
+          for (int i = 0; i < 4; i++) l[i] = hexval(q[2 + i]);
+          unsigned low = (unsigned)((l[0] << 12) | (l[1] << 8) | (l[2] << 4) | l[3]);
+          if (low >= 0xDC00 && low <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00);
+            q += 6;
+          }
+        }
+        w = utf8_put(w, cp);
+        break;
+      }
+      default: break;
+    }
+  }
+  *w = '\0';
+  c->p = close + 1;
+  return out;
+}
 
-static jval_t *new_val(jtype_t type) {
-  jval_t *v = calloc(1, sizeof(*v));
-  if (v) v->type = type;
+static jval_t *new_val(json_ctx_t *c, jtype_t type) {
+  jval_t *v = arena_alloc(c->a, sizeof(*v));
+  if (!v) {
+    c->err = "arena is full";
+    return NULL;
+  }
+  v->type = type;
   return v;
 }
 
-static jval_t *parse_array(const char **p, const char **err, int depth) {
-  (*p)++; /* [ */
-  jval_t *v = new_val(J_ARR);
-  if (!v) {
-    *err = "out of memory";
-    return NULL;
+static jval_t *parse_value(json_ctx_t *c, int depth);
+
+static int push_item(json_ctx_t *c, jval_t *v, char *key, jval_t *item) {
+  jval_t **nitems = arena_alloc(c->a, sizeof(*nitems) * (v->count + 1));
+  char **nkeys = NULL;
+  if (!nitems) {
+    c->err = "arena is full";
+    return 0;
   }
-  skip_ws(p);
-  if (**p == ']') {
-    (*p)++;
+  if (v->type == J_OBJ) {
+    nkeys = arena_alloc(c->a, sizeof(*nkeys) * (v->count + 1));
+    if (!nkeys) {
+      c->err = "arena is full";
+      return 0;
+    }
+  }
+  for (size_t i = 0; i < v->count; i++) {
+    nitems[i] = v->items[i];
+    if (nkeys) nkeys[i] = v->keys[i];
+  }
+  nitems[v->count] = item;
+  if (nkeys) nkeys[v->count] = key;
+  v->items = nitems;
+  if (nkeys) v->keys = nkeys;
+  v->count++;
+  return 1;
+}
+
+static jval_t *parse_array(json_ctx_t *c, int depth) {
+  c->p++; /* [ */
+  jval_t *v = new_val(c, J_ARR);
+  if (!v) return NULL;
+  skip_ws(c);
+  if (*c->p == ']') {
+    c->p++;
     return v;
   }
   for (;;) {
-    jval_t *item = parse_value(p, err, depth + 1);
-    if (!item) {
-      json_free(v);
-      return NULL;
-    }
-    jval_t **next = realloc(v->items, sizeof(*next) * (v->count + 1));
-    if (!next) {
-      json_free(item);
-      json_free(v);
-      *err = "out of memory";
-      return NULL;
-    }
-    v->items = next;
-    v->items[v->count++] = item;
-    skip_ws(p);
-    if (**p == ',') {
-      (*p)++;
+    jval_t *item = parse_value(c, depth + 1);
+    if (!item) return NULL;
+    if (!push_item(c, v, NULL, item)) return NULL;
+    skip_ws(c);
+    if (*c->p == ',') {
+      c->p++;
       continue;
     }
-    if (**p == ']') {
-      (*p)++;
+    if (*c->p == ']') {
+      c->p++;
       return v;
     }
-    json_free(v);
-    *err = "expected ',' or ']'";
+    c->err = "expected ',' or ']'";
     return NULL;
   }
 }
 
-static jval_t *parse_object(const char **p, const char **err, int depth) {
-  (*p)++; /* { */
-  jval_t *v = new_val(J_OBJ);
-  if (!v) {
-    *err = "out of memory";
-    return NULL;
-  }
-  skip_ws(p);
-  if (**p == '}') {
-    (*p)++;
+static jval_t *parse_object(json_ctx_t *c, int depth) {
+  c->p++; /* { */
+  jval_t *v = new_val(c, J_OBJ);
+  if (!v) return NULL;
+  skip_ws(c);
+  if (*c->p == '}') {
+    c->p++;
     return v;
   }
   for (;;) {
-    skip_ws(p);
-    char *key = parse_string(p, err);
-    if (!key) {
-      json_free(v);
+    skip_ws(c);
+    char *key = parse_string(c);
+    if (!key) return NULL;
+    skip_ws(c);
+    if (*c->p != ':') {
+      c->err = "expected ':'";
       return NULL;
     }
-    skip_ws(p);
-    if (**p != ':') {
-      free(key);
-      json_free(v);
-      *err = "expected ':'";
-      return NULL;
-    }
-    (*p)++;
-    jval_t *item = parse_value(p, err, depth + 1);
-    if (!item) {
-      free(key);
-      json_free(v);
-      return NULL;
-    }
-    char **nkeys = realloc(v->keys, sizeof(*nkeys) * (v->count + 1));
-    jval_t **nitems = realloc(v->items, sizeof(*nitems) * (v->count + 1));
-    if (!nkeys || !nitems) {
-      if (nkeys) v->keys = nkeys;
-      if (nitems) v->items = nitems;
-      free(key);
-      json_free(item);
-      json_free(v);
-      *err = "out of memory";
-      return NULL;
-    }
-    v->keys = nkeys;
-    v->items = nitems;
-    v->keys[v->count] = key;
-    v->items[v->count] = item;
-    v->count++;
-    skip_ws(p);
-    if (**p == ',') {
-      (*p)++;
+    c->p++;
+    jval_t *item = parse_value(c, depth + 1);
+    if (!item) return NULL;
+    if (!push_item(c, v, key, item)) return NULL;
+    skip_ws(c);
+    if (*c->p == ',') {
+      c->p++;
       continue;
     }
-    if (**p == '}') {
-      (*p)++;
+    if (*c->p == '}') {
+      c->p++;
       return v;
     }
-    json_free(v);
-    *err = "expected ',' or '}'";
+    c->err = "expected ',' or '}'";
     return NULL;
   }
 }
 
-static jval_t *parse_value(const char **p, const char **err, int depth) {
+static jval_t *parse_value(json_ctx_t *c, int depth) {
   if (depth > 64) {
-    *err = "too deep";
+    c->err = "too deep";
     return NULL;
   }
-  skip_ws(p);
-  char c = **p;
-  if (c == '{') return parse_object(p, err, depth);
-  if (c == '[') return parse_array(p, err, depth);
-  if (c == '"') {
-    jval_t *v = new_val(J_STR);
-    if (!v) {
-      *err = "out of memory";
-      return NULL;
-    }
-    v->str = parse_string(p, err);
-    if (!v->str) {
-      free(v);
-      return NULL;
-    }
+  skip_ws(c);
+  char ch = *c->p;
+  if (ch == '{') return parse_object(c, depth);
+  if (ch == '[') return parse_array(c, depth);
+  if (ch == '"') {
+    jval_t *v = new_val(c, J_STR);
+    if (!v) return NULL;
+    v->str = parse_string(c);
+    if (!v->str) return NULL;
     return v;
   }
-  if (c == 't' && strncmp(*p, "true", 4) == 0) {
-    *p += 4;
-    jval_t *v = new_val(J_BOOL);
+  if (ch == 't' && strncmp(c->p, "true", 4) == 0) {
+    c->p += 4;
+    jval_t *v = new_val(c, J_BOOL);
     if (v) v->boolean = 1;
     return v;
   }
-  if (c == 'f' && strncmp(*p, "false", 5) == 0) {
-    *p += 5;
-    return new_val(J_BOOL);
+  if (ch == 'f' && strncmp(c->p, "false", 5) == 0) {
+    c->p += 5;
+    return new_val(c, J_BOOL);
   }
-  if (c == 'n' && strncmp(*p, "null", 4) == 0) {
-    *p += 4;
-    return new_val(J_NULL);
+  if (ch == 'n' && strncmp(c->p, "null", 4) == 0) {
+    c->p += 4;
+    return new_val(c, J_NULL);
   }
-  if (c == '-' || (c >= '0' && c <= '9')) {
+  if (ch == '-' || (ch >= '0' && ch <= '9')) {
     char *end = NULL;
-    double num = strtod(*p, &end);
-    if (end == *p) {
-      *err = "bad number";
+    double num = strtod(c->p, &end);
+    if (end == c->p) {
+      c->err = "bad number";
       return NULL;
     }
-    *p = end;
-    jval_t *v = new_val(J_NUM);
+    c->p = end;
+    jval_t *v = new_val(c, J_NUM);
     if (v) v->num = num;
     return v;
   }
-  *err = "unexpected character";
+  c->err = "unexpected character";
   return NULL;
 }
 
-jval_t *json_parse(const char *text, const char **err) {
-  const char *p = text;
-  *err = NULL;
-  jval_t *v = parse_value(&p, err, 0);
-  if (!v) return NULL;
-  skip_ws(&p);
-  if (*p != '\0') {
-    json_free(v);
-    *err = "trailing characters";
+jval_t *json_parse(arena_t *a, const char *text, const char **err) {
+  json_ctx_t c;
+  c.a = a;
+  c.p = text;
+  c.err = NULL;
+  jval_t *v = parse_value(&c, 0);
+  if (!v) {
+    if (err) *err = c.err ? c.err : "parse error";
     return NULL;
   }
+  skip_ws(&c);
+  if (*c.p != '\0') {
+    if (err) *err = "trailing characters";
+    return NULL;
+  }
+  if (err) *err = NULL;
   return v;
 }
 
 void json_free(jval_t *v) {
-  if (!v) return;
-  if (v->type == J_STR) free(v->str);
-  for (size_t i = 0; i < v->count; i++) {
-    if (v->keys) free(v->keys[i]);
-    json_free(v->items[i]);
-  }
-  free(v->keys);
-  free(v->items);
-  free(v);
+  (void)v; /* arena memory: nothing to free */
 }
 
 jval_t *json_obj_get(const jval_t *v, const char *key) {
@@ -334,59 +372,85 @@ int json_bool(const jval_t *v, int fallback) {
 
 /* ── writer ─────────────────────────────────────────────────────────── */
 
-static void jb_reserve(jbuf_t *b, size_t extra) {
-  if (b->len + extra + 1 <= b->cap) return;
+static int jb_grow(jbuf_t *b, size_t extra) {
+  if (b->len + extra + 1 <= b->cap) return 1;
+  if (b->arena) {
+    size_t cap = b->cap ? b->cap : 256;
+    while (cap < b->len + extra + 1) cap *= 2;
+    char *next = arena_alloc(b->arena, cap);
+    if (!next) {
+      b->oom = 1;
+      return 0;
+    }
+    if (b->len && b->data) memcpy(next, b->data, b->len);
+    b->data = next;
+    b->cap = cap;
+    return 1;
+  }
   size_t cap = b->cap ? b->cap : 256;
   while (cap < b->len + extra + 1) cap *= 2;
   char *next = realloc(b->data, cap);
-  if (!next) return; /* out of memory: keep what we have */
+  if (!next) {
+    b->oom = 1;
+    return 0;
+  }
   b->data = next;
   b->cap = cap;
+  return 1;
 }
 
 void jb_init(jbuf_t *b) {
   b->data = NULL;
   b->len = 0;
   b->cap = 0;
+  b->arena = NULL;
+  b->oom = 0;
+}
+
+void jb_init_arena(jbuf_t *b, arena_t *a, size_t cap) {
+  b->arena = a;
+  b->cap = cap;
+  b->len = 0;
+  b->oom = 0;
+  b->data = cap ? arena_alloc(a, cap) : NULL;
+  if (!b->data) b->oom = 1;
 }
 
 void jb_free(jbuf_t *b) {
-  free(b->data);
+  if (!b->arena) free(b->data);
   b->data = NULL;
   b->len = 0;
   b->cap = 0;
+  b->arena = NULL;
 }
 
 void jb_putc(jbuf_t *b, char c) {
-  jb_reserve(b, 1);
-  if (b->len + 1 < b->cap + 1 && b->data) {
-    b->data[b->len++] = c;
-    b->data[b->len] = '\0';
-  }
+  if (b->oom) return;
+  if (!jb_grow(b, 1)) return;
+  b->data[b->len++] = c;
+  b->data[b->len] = '\0';
 }
 
 void jb_puts(jbuf_t *b, const char *s) {
+  if (b->oom) return;
   size_t n = strlen(s);
-  jb_reserve(b, n);
-  if (!b->data) return;
+  if (!jb_grow(b, n)) return;
   memcpy(b->data + b->len, s, n);
   b->len += n;
   b->data[b->len] = '\0';
 }
 
 void jb_printf(jbuf_t *b, const char *fmt, ...) {
+  if (b->oom) return;
   va_list ap;
   va_start(ap, fmt);
   va_list ap2;
   va_copy(ap2, ap);
   int need = vsnprintf(NULL, 0, fmt, ap);
   va_end(ap);
-  if (need > 0) {
-    jb_reserve(b, (size_t)need);
-    if (b->data) {
-      vsnprintf(b->data + b->len, (size_t)need + 1, fmt, ap2);
-      b->len += (size_t)need;
-    }
+  if (need > 0 && jb_grow(b, (size_t)need)) {
+    vsnprintf(b->data + b->len, (size_t)need + 1, fmt, ap2);
+    b->len += (size_t)need;
   }
   va_end(ap2);
 }

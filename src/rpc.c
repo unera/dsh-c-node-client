@@ -10,9 +10,10 @@
 #define cdshnc_getpid _getpid
 #else
 #include <unistd.h>
-#include "mem.h"
 #define cdshnc_getpid getpid
 #endif
+
+#include "mem.h"
 
 #define MAX_METHODS 64
 
@@ -73,12 +74,13 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_json_str(out, app->cfg.base);
   jb_puts(out, ",\"approver\":");
   jb_json_str(out, app->cfg.approver);
+  jb_printf(out, ",\"maxConcurrent\":%d", app->cfg.max_concurrent);
+  jb_printf(out, ",\"arenaBytes\":%d", app->cfg.arena_bytes);
+  jb_printf(out, ",\"controlSlots\":%d", app->cfg.control_slots);
   mem_stats_t ms;
   mem_get_stats(&ms);
   jb_printf(out, ",\"mem\":{\"blocks\":%zu,\"bytes\":%zu,\"peakBytes\":%zu,\"allocs\":%llu,\"frees\":%llu}",
             ms.blocks, ms.bytes, ms.peak_bytes, ms.allocs, ms.frees);
-  jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
-  jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
   if (app->epoch_known) jb_printf(out, ",\"epoch\":%ld", app->epoch);
   else jb_puts(out, ",\"epoch\":null");
   jb_printf(out, ",\"clientEpoch\":%ld", app->client_epoch);
@@ -87,28 +89,35 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_printf(out, ",\"announced\":%s", app->announced ? "true" : "false");
   if (app->node_id) jb_printf(out, ",\"nodeId\":%ld", app->node_id);
   else jb_puts(out, ",\"nodeId\":null");
+  jb_printf(out, ",\"commands\":{\"running\":%d,\"slots\":%d}",
+            app->commands_running, app->commands_slots);
+  jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
+  jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
   jb_puts(out, "}");
 }
 
-static int m_status_get(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_status_get(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
   (void)params;
+  (void)arena;
   (void)err;
   (void)errsz;
   write_status(app, out);
   return 0;
 }
 
-static int m_ping(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_ping(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
   (void)app;
   (void)params;
+  (void)arena;
   (void)err;
   (void)errsz;
   jb_puts(out, "{\"pong\":true}");
   return 0;
 }
 
-static int m_rpc_list(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_rpc_list(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
   (void)params;
+  (void)arena;
   (void)err;
   (void)errsz;
   jb_puts(out, "[");
@@ -127,16 +136,11 @@ static int m_rpc_list(app_t *app, const jval_t *params, jbuf_t *out, char *err, 
   return 0;
 }
 
-void rpc_register_builtins(void) {
-  rpc_register("status.get", "process and protocol state", m_status_get);
-  rpc_register("ping", "liveness check of the control API", m_ping);
-  rpc_register("rpc.list", "list the registered methods", m_rpc_list);
-}
-
 /* ── test-only methods ───────────────────────────────────────────────── */
 
-static int m_test_echo(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_echo(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
   (void)app;
+  (void)arena;
   (void)err;
   (void)errsz;
   if (!params || params->type != J_OBJ) {
@@ -160,7 +164,8 @@ static int m_test_echo(app_t *app, const jval_t *params, jbuf_t *out, char *err,
   return 0;
 }
 
-static int m_test_set_state(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_set_state(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+  (void)arena;
   (void)err;
   (void)errsz;
   if (params && params->type == J_OBJ) {
@@ -182,11 +187,13 @@ static int m_test_set_state(app_t *app, const jval_t *params, jbuf_t *out, char 
   return 0;
 }
 
-static int m_test_memdump(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+static int m_test_memdump(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
   (void)app;
   (void)params;
+  (void)arena;
   (void)err;
   (void)errsz;
+  /* a fixed stack buffer: the dump must not allocate, it is read BY the allocator */
   char buf[256 * 1024];
   size_t n = mem_dump(buf, sizeof(buf));
   if (n < sizeof(buf) - 1) jb_puts(out, buf);
@@ -194,13 +201,17 @@ static int m_test_memdump(app_t *app, const jval_t *params, jbuf_t *out, char *e
   return 0;
 }
 
+void rpc_register_builtins(void) {
+  rpc_register("status.get", "process and protocol state", m_status_get);
+  rpc_register("ping", "liveness check of the control API", m_ping);
+  rpc_register("rpc.list", "list the registered methods", m_rpc_list);
+}
+
 void rpc_register_test_methods(void) {
   rpc_register("test.echo", "echo a value back (test API)", m_test_echo);
   rpc_register("test.setstate", "set protocol state for a test (test API)", m_test_set_state);
   rpc_register("test.memdump", "list the live allocations (test API)", m_test_memdump);
 }
-
-
 
 /* ── the route ───────────────────────────────────────────────────────── */
 
@@ -231,10 +242,9 @@ static void id_take(rpc_id_t *id, const jval_t *v) {
     id->num = v->num;
   } else if (v->type == J_STR) {
     id->has = 1;
-    id->is_num = 0;
     snprintf(id->str, sizeof(id->str), "%s", v->str);
   } else if (v->type == J_NULL) {
-    id->has = 1; /* explicit null: answer null */
+    id->has = 1;
   }
 }
 
@@ -260,21 +270,24 @@ static void rpc_error(jbuf_t *out, const rpc_id_t *id, const char *code, const c
   jb_puts(out, "}}");
 }
 
-static int rpc_call(app_t *app, const char *body, size_t body_len, jbuf_t *out) {
-  char *text = malloc(body_len + 1);
-  if (!text) return 500;
+static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *arena, jbuf_t *out) {
+  /* the request lives in the connection arena; a body is bounded by it */
+  char *text = arena_alloc(arena, body_len + 1);
+  if (!text) {
+    rpc_id_t noid = {0};
+    rpc_error(out, &noid, "too_large", "request does not fit the connection arena");
+    return 413;
+  }
   memcpy(text, body, body_len);
   text[body_len] = '\0';
   const char *perr = NULL;
-  jval_t *req = json_parse(text, &perr);
-  free(text);
+  jval_t *req = json_parse(arena, text, &perr);
   if (!req) {
     rpc_id_t noid = {0};
     rpc_error(out, &noid, "bad_request", perr ? perr : "malformed JSON");
     return 400;
   }
   if (req->type != J_OBJ) {
-    json_free(req);
     rpc_id_t noid = {0};
     rpc_error(out, &noid, "bad_request", "expected an object");
     return 400;
@@ -283,30 +296,30 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, jbuf_t *out) 
   id_take(&id, json_obj_get(req, "id"));
   const char *name = json_str(json_obj_get(req, "method"), NULL);
   if (!name) {
-    json_free(req);
     rpc_error(out, &id, "bad_request", "the method is required");
     return 400;
   }
   const rpc_entry_t *entry = find_method(name, app->test_api);
   if (!entry) {
-    json_free(req);
     rpc_error(out, &id, "unknown_method", "no such method");
     return 400;
   }
   const jval_t *params = json_obj_get(req, "params");
   if (params && params->type != J_OBJ && params->type != J_NULL) {
-    json_free(req);
     rpc_error(out, &id, "bad_args", "params must be an object");
     return 400;
   }
+  /* the result goes into a block from the same arena: one reset frees both */
   jbuf_t result;
-  jb_init(&result);
+  jb_init_arena(&result, arena, 4096);
+  if (result.oom) {
+    rpc_error(out, &id, "too_large", "connection arena is full");
+    return 413;
+  }
   char err[512] = "";
-  int rc = entry->fn(app, params, &result, err, sizeof(err));
+  int rc = entry->fn(app, params, arena, &result, err, sizeof(err));
   if (rc != 0) {
     rpc_error(out, &id, "internal", err[0] ? err : "internal error");
-    jb_free(&result);
-    json_free(req);
     return 400;
   }
   jb_puts(out, "{\"id\":");
@@ -314,14 +327,15 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, jbuf_t *out) 
   jb_puts(out, ",\"result\":");
   jb_puts(out, result.data ? result.data : "null");
   jb_puts(out, "}");
-  jb_free(&result);
-  json_free(req);
   return 200;
 }
 
 int rpc_route(app_t *app, const char *method, const char *target,
-              const char *body, size_t body_len, jbuf_t *out, const char **content_type) {
+              const char *body, size_t body_len, arena_t *arena,
+              jbuf_t *out, const char **content_type) {
   *content_type = "application/json; charset=utf-8";
+  jb_init_arena(out, arena, 4096);
+  if (out->oom) return 413;
 
   if (strcmp(method, "GET") == 0 && strcmp(target, "/api/status") == 0) {
     write_status(app, out);
@@ -329,7 +343,7 @@ int rpc_route(app_t *app, const char *method, const char *target,
   }
 
   if (strcmp(method, "POST") == 0 && strcmp(target, "/rpc") == 0) {
-    return rpc_call(app, body, body_len, out);
+    return rpc_call(app, body, body_len, arena, out);
   }
 
   jb_puts(out, "{\"code\":\"not_found\",\"message\":\"no such route\"}");

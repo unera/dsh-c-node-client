@@ -184,6 +184,30 @@ c-dshnc/fast:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/build
 .PHONY : c-dshnc/fast
 
+src/arena.o: src/arena.c.o
+.PHONY : src/arena.o
+
+# target to build an object file
+src/arena.c.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/arena.c.o
+.PHONY : src/arena.c.o
+
+src/arena.i: src/arena.c.i
+.PHONY : src/arena.i
+
+# target to preprocess a source file
+src/arena.c.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/arena.c.i
+.PHONY : src/arena.c.i
+
+src/arena.s: src/arena.c.s
+.PHONY : src/arena.s
+
+# target to generate assembly for a file
+src/arena.c.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/arena.c.s
+.PHONY : src/arena.c.s
+
 src/config.o: src/config.c.o
 .PHONY : src/config.o
 
@@ -438,6 +462,9 @@ help:
 	@echo "... rebuild_cache"
 	@echo "... test"
 	@echo "... c-dshnc"
+	@echo "... src/arena.o"
+	@echo "... src/arena.i"
+	@echo "... src/arena.s"
 	@echo "... src/config.o"
 	@echo "... src/config.i"
 	@echo "... src/config.s"

@@ -23,17 +23,21 @@ a `state` frame), never recomputed by the client.
   delay, epoch/client-epoch resets on 409/4409/4001;
 - `max_commandno` is adopted from the server (fetch answer and `state` frame),
   never recomputed from what arrived;
+- parallel commands: `maxConcurrent` slots (default 5), each with its own arena
+  (`arenaBytes`, default 1 MiB); a command and its result are built from that
+  arena, reset when the slot is free again; a result that does not fit is
+  answered `internal` "arena exhausted" from static memory;
 - the local control API: an HTTP server on a unix socket (or loopback TCP where
-  unix sockets are not available) serving
+  unix sockets are not available) with a fixed pool of connection slots
+  (`controlSlots`, default 5, the rest of the pool waits) serving
 
 - `GET /api/status` — the process and protocol state;
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
-Not yet: parallel commands (`maxConcurrent` is read but the loop runs one
-command at a time), the sandbox (any command with a mode other than `full` is
-refused with `sandbox_unavailable`), the other plugins (files, job, session,
-approvals), file transfer, and the local GUI itself.
+Not yet: the sandbox (any command with a mode other than `full` is refused with
+`sandbox_unavailable`), the other plugins (files, job, session, approvals),
+file transfer, and the local GUI itself.
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer

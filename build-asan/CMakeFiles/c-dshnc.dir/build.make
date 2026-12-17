@@ -184,10 +184,24 @@ CMakeFiles/c-dshnc.dir/src/mem.c.s: cmake_force
 	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling C source to assembly CMakeFiles/c-dshnc.dir/src/mem.c.s"
 	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -S /home/dsh/work/ai/src/c-dshnc/src/mem.c -o CMakeFiles/c-dshnc.dir/src/mem.c.s
 
+CMakeFiles/c-dshnc.dir/src/arena.c.o: CMakeFiles/c-dshnc.dir/flags.make
+CMakeFiles/c-dshnc.dir/src/arena.c.o: /home/dsh/work/ai/src/c-dshnc/src/arena.c
+CMakeFiles/c-dshnc.dir/src/arena.c.o: CMakeFiles/c-dshnc.dir/compiler_depend.ts
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_9) "Building C object CMakeFiles/c-dshnc.dir/src/arena.c.o"
+	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -MD -MT CMakeFiles/c-dshnc.dir/src/arena.c.o -MF CMakeFiles/c-dshnc.dir/src/arena.c.o.d -o CMakeFiles/c-dshnc.dir/src/arena.c.o -c /home/dsh/work/ai/src/c-dshnc/src/arena.c
+
+CMakeFiles/c-dshnc.dir/src/arena.c.i: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Preprocessing C source to CMakeFiles/c-dshnc.dir/src/arena.c.i"
+	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -E /home/dsh/work/ai/src/c-dshnc/src/arena.c > CMakeFiles/c-dshnc.dir/src/arena.c.i
+
+CMakeFiles/c-dshnc.dir/src/arena.c.s: cmake_force
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green "Compiling C source to assembly CMakeFiles/c-dshnc.dir/src/arena.c.s"
+	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -S /home/dsh/work/ai/src/c-dshnc/src/arena.c -o CMakeFiles/c-dshnc.dir/src/arena.c.s
+
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: CMakeFiles/c-dshnc.dir/flags.make
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: /home/dsh/work/ai/src/c-dshnc/src/curl_uv.c
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: CMakeFiles/c-dshnc.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_9) "Building C object CMakeFiles/c-dshnc.dir/src/curl_uv.c.o"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_10) "Building C object CMakeFiles/c-dshnc.dir/src/curl_uv.c.o"
 	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -MD -MT CMakeFiles/c-dshnc.dir/src/curl_uv.c.o -MF CMakeFiles/c-dshnc.dir/src/curl_uv.c.o.d -o CMakeFiles/c-dshnc.dir/src/curl_uv.c.o -c /home/dsh/work/ai/src/c-dshnc/src/curl_uv.c
 
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.i: cmake_force
@@ -201,7 +215,7 @@ CMakeFiles/c-dshnc.dir/src/curl_uv.c.s: cmake_force
 CMakeFiles/c-dshnc.dir/src/proto.c.o: CMakeFiles/c-dshnc.dir/flags.make
 CMakeFiles/c-dshnc.dir/src/proto.c.o: /home/dsh/work/ai/src/c-dshnc/src/proto.c
 CMakeFiles/c-dshnc.dir/src/proto.c.o: CMakeFiles/c-dshnc.dir/compiler_depend.ts
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_10) "Building C object CMakeFiles/c-dshnc.dir/src/proto.c.o"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_11) "Building C object CMakeFiles/c-dshnc.dir/src/proto.c.o"
 	/usr/bin/cc $(C_DEFINES) $(C_INCLUDES) $(C_FLAGS) -MD -MT CMakeFiles/c-dshnc.dir/src/proto.c.o -MF CMakeFiles/c-dshnc.dir/src/proto.c.o.d -o CMakeFiles/c-dshnc.dir/src/proto.c.o -c /home/dsh/work/ai/src/c-dshnc/src/proto.c
 
 CMakeFiles/c-dshnc.dir/src/proto.c.i: cmake_force
@@ -222,6 +236,7 @@ c__dshnc_OBJECTS = \
 "CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o" \
 "CMakeFiles/c-dshnc.dir/src/log.c.o" \
 "CMakeFiles/c-dshnc.dir/src/mem.c.o" \
+"CMakeFiles/c-dshnc.dir/src/arena.c.o" \
 "CMakeFiles/c-dshnc.dir/src/curl_uv.c.o" \
 "CMakeFiles/c-dshnc.dir/src/proto.c.o"
 
@@ -236,6 +251,7 @@ c-dshnc: CMakeFiles/c-dshnc.dir/src/config.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/src/log.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/src/mem.c.o
+c-dshnc: CMakeFiles/c-dshnc.dir/src/arena.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/src/curl_uv.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/src/proto.c.o
 c-dshnc: CMakeFiles/c-dshnc.dir/build.make
@@ -247,7 +263,7 @@ c-dshnc: /usr/lib/x86_64-linux-gnu/libpthread.a
 c-dshnc: /usr/lib/x86_64-linux-gnu/libdl.a
 c-dshnc: /usr/lib/x86_64-linux-gnu/librt.a
 c-dshnc: CMakeFiles/c-dshnc.dir/link.txt
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --bold --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_11) "Linking C executable c-dshnc"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --green --bold --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=$(CMAKE_PROGRESS_12) "Linking C executable c-dshnc"
 	$(CMAKE_COMMAND) -E cmake_link_script CMakeFiles/c-dshnc.dir/link.txt --verbose=$(VERBOSE)
 
 # Rule to build all files generated by this target.

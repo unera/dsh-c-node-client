@@ -17,7 +17,7 @@
 
 typedef struct curlu curlu_t;
 typedef struct curlu_req curlu_req_t;
-typedef struct curlu_ws curlu_ws_t;
+typedef struct wsctx curlu_ws_t;
 
 typedef void (*curlu_http_cb)(curlu_req_t *req, long status, const char *body, size_t len,
                               const char *error, void *ud);
@@ -25,12 +25,19 @@ typedef void (*curlu_ws_open_cb)(void *ud);
 typedef void (*curlu_ws_text_cb)(void *ud, const char *data, size_t len);
 typedef void (*curlu_ws_close_cb)(void *ud, int code, const char *reason);
 
-int curlu_init(curlu_t **out, uv_loop_t *loop, char *err, size_t errsz);
+/**
+ * `max_requests` request contexts are allocated at init, each with a fixed
+ * response buffer of `resp_cap` bytes. No per-request allocation happens after
+ * that.
+ */
+int curlu_init(curlu_t **out, uv_loop_t *loop, int max_requests, int resp_cap,
+               char *err, size_t errsz);
 void curlu_close(curlu_t *c);
 
 /**
  * One HTTP request. The callback fires exactly once, with `error` set on a
- * transport failure (status is then 0).
+ * transport failure (status is then 0). `body` is NOT copied: it must stay
+ * alive until the callback runs (an arena block, string literal, ...).
  */
 curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const char *token,
                         const char *content_type, const char *body, size_t body_len,

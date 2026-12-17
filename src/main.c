@@ -132,7 +132,7 @@ int main(int argc, char **argv) {
   handler.route = rpc_route;
 
   http_server_t *srv = NULL;
-  if (http_server_start(&loop, app.cfg.control, &app, &handler, &srv, err, sizeof(err)) != 0) {
+  if (http_server_start(&loop, app.cfg.control, &app, &handler, app.cfg.control_slots, &srv, err, sizeof(err)) != 0) {
     fprintf(stderr, "c-dshnc: %s\n", err);
     uv_loop_close(&loop);
     return 1;

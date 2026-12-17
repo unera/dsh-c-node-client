@@ -220,7 +220,7 @@ test('announce, websocket and an empty fetch: the loop sleeps on state frames', 
   assert.strictEqual(fetch.method, 'GET')
   assert.strictEqual(fetch.query.epoch, '5')
   assert.strictEqual(fetch.query.client_epoch, String(announce.body.client_epoch))
-  assert.strictEqual(fetch.query.limit, '1')
+  assert.strictEqual(fetch.query.limit, '5')
 
   // empty batch: a state frame again, and no polling
   await waitFor(() => fake.frames.filter((f) => f.t === 'state').length >= 2, 'second state frame')
@@ -373,6 +373,78 @@ test('ping is answered with pong and a missed pong reconnects the socket', async
   await waitFor(() => fake.connections >= 2, 'reconnect after missed pong', 8000)
 })
 
+test('commands run in parallel up to maxConcurrent', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r1 = fake.waitResult(51)
+  const r2 = fake.waitResult(52)
+  fake.queue.push(
+    { seq: 51, api: 1, method: 'exec', args: { command: 'sleep 0.3; printf first' }, timeout: 10, sandbox: { mode: 'full' } },
+    { seq: 52, api: 1, method: 'exec', args: { command: 'sleep 0.3; printf second' }, timeout: 10, sandbox: { mode: 'full' } },
+  )
+  fake.maxCommandno = 52
+  const started = Date.now()
+  fake.pushState()
+
+  const [a, b] = await Promise.all([r1, r2])
+  const elapsed = Date.now() - started
+  assert.strictEqual(a.results[0].text, 'first')
+  assert.strictEqual(b.results[0].text, 'second')
+  // one at a time would take 600 ms; two slots take ~300 ms
+  assert.ok(elapsed < 550, `commands did not run in parallel: ${elapsed} ms`)
+
+  const st = await status(home.sock)
+  assert.strictEqual(st.maxConcurrent, 5)
+  assert.strictEqual(st.commands.slots, 5)
+})
+
+test('a result that does not fit the arena is refused from static memory', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake, { arenaBytes: 131072 })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const resultPromise = fake.waitResult(61)
+  fake.queue.push({
+    seq: 61, api: 1, method: 'exec',
+    args: { command: 'head -c 40000 /dev/zero | tr "\\0" x' },
+    timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 61
+  fake.pushState()
+
+  const result = await resultPromise
+  assert.strictEqual(result.ok, false)
+  assert.strictEqual(result.code, 'internal')
+  assert.match(result.message, /arena/)
+
+  // the client is still alive and its own memory is unchanged
+  const st = await status(home.sock)
+  assert.strictEqual(st.arenaBytes, 131072)
+  assert.strictEqual(st.commands.running, 0)
+})
+
+test('config limits reach the status: maxConcurrent, arenaBytes, controlSlots', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake, { maxConcurrent: 3, arenaBytes: 262144, controlSlots: 7 })
+  const { ready } = startClient(t, home)
+  await ready
+  const st = await status(home.sock)
+  assert.strictEqual(st.maxConcurrent, 3)
+  assert.strictEqual(st.arenaBytes, 262144)
+  assert.strictEqual(st.controlSlots, 7)
+  assert.strictEqual(st.commands.slots, 3)
+  const fetch = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/commands'), 'fetch')
+  assert.strictEqual(fetch.query.limit, '3')
+})
+
 test('own memory does not grow over repeated exchanges', async (t) => {
   const fake = await new FakeNode().start(t)
   const home = makeHome(t, fake)
@@ -398,4 +470,5 @@ test('own memory does not grow over repeated exchanges', async (t) => {
   const after = await cycles(25)
   assert.strictEqual(after.blocks, steady.blocks, `blocks grew: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
   assert.strictEqual(after.bytes, steady.bytes, `bytes grew: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
+  assert.strictEqual(after.allocs, steady.allocs, `own malloc happened at runtime: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
 })

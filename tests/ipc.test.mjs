@@ -15,7 +15,7 @@ function startClient (t, extraArgs = [], env = {}) {
   const sock = join(dir, 'ctl.sock')
   const child = spawn(BIN, ['--listen', `unix:${sock}`, ...extraArgs], {
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, ...env },
+    env: { ...process.env, DSHNC_HOME: dir, ...env },
   })
   const ready = new Promise((resolve, reject) => {
     let out = ''
