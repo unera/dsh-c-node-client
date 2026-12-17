@@ -107,6 +107,17 @@ typedef struct slot {
   char transfer_part[PATH_MAX + 32];
   size_t transfer_size;
   char transfer_mode[16];
+
+  /* pipeFromDevice / pipeToDevice */
+  int is_pipe;      /* 1 — from, 2 — to */
+  int pipe_phase;   /* 0 spawn, 1 upload/download, 2 process, 3 report */
+  FILE *pipe_tmp;
+  int pipe_fd;
+  char pipe_host_path[512];
+  unsigned long long pipe_bytes;
+  char pipe_stderr[4096];
+  size_t pipe_stderr_len;
+  int pipe_timed_out;
   int flush_wait; /* a #INTERNAL.FLUSH barrier waiting for the other slots */
 
   uv_process_t proc;
@@ -2380,6 +2391,438 @@ static void on_transfer_done(curlu_req_t *req, long status, const char *body, si
   (void)p;
 }
 
+/* ── pipeFromDevice / pipeToDevice ───────────────────────────────────── */
+
+/* A temporary file for the stream: with `arenaFile` set it is created next to
+   that file (the storage the user chose for spills), otherwise tmpfile(). The
+   name is unlinked at once: only the descriptor lives. */
+static FILE *pipe_open_tmp(proto_t *p) {
+  const char *backing = p->app->cfg.arena_file;
+  if (backing && *backing) {
+    char dir[1024];
+    snprintf(dir, sizeof(dir), "%s", backing);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) *slash = '\0';
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/c-dshnc-pipe-XXXXXX", dir);
+    int fd = mkstemp(path);
+    if (fd >= 0) {
+      unlink(path);
+      FILE *f = fdopen(fd, "w+b");
+      if (f) return f;
+      close(fd);
+      return NULL;
+    }
+  }
+  return tmpfile();
+}
+
+static void pipe_try_finish(slot_t *s);
+static void pipe_spawn(slot_t *s, int dir);
+static void pipe_start_upload(slot_t *s);
+static void on_pipe_transfer_done(curlu_req_t *req, long status, const char *body, size_t len,
+                                  const char *error, void *ud);
+
+static void pipe_stderr_append(slot_t *s, const char *data, size_t n) {
+  if (n >= sizeof(s->pipe_stderr)) {
+    data += n - sizeof(s->pipe_stderr);
+    n = sizeof(s->pipe_stderr);
+    s->pipe_stderr_len = 0;
+  }
+  if (s->pipe_stderr_len + n > sizeof(s->pipe_stderr)) {
+    size_t drop = s->pipe_stderr_len + n - sizeof(s->pipe_stderr);
+    memmove(s->pipe_stderr, s->pipe_stderr + drop, s->pipe_stderr_len - drop);
+    s->pipe_stderr_len -= drop;
+  }
+  memcpy(s->pipe_stderr + s->pipe_stderr_len, data, n);
+  s->pipe_stderr_len += n;
+  s->pipe_stderr[s->pipe_stderr_len] = '\0';
+}
+
+static void on_pipe_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+  (void)h;
+  (void)suggested;
+  buf->base = arena_alloc(&((slot_t *)((uv_handle_t *)h)->data)->arena, 4096);
+  buf->len = buf->base ? 4096 : 0;
+}
+
+static void on_pipe_data(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+  slot_t *s = stream->data;
+  if (nread > 0) {
+    if (stream == (uv_stream_t *)&s->err_pipe) {
+      pipe_stderr_append(s, buf->base, (size_t)nread);
+      return;
+    }
+    /* stdout: for `from` it goes to the temporary file; for `to` there is no
+       stdout pipe at all */
+    if (s->is_pipe == 1 && s->pipe_tmp) {
+      if (fwrite(buf->base, 1, (size_t)nread, s->pipe_tmp) != (size_t)nread) {
+        log_warn("pipe seq=%ld: write to the temporary file failed", s->seq);
+      }
+      s->pipe_bytes += (unsigned long long)nread;
+    }
+    return;
+  }
+  if (nread < 0) {
+    uv_read_stop(stream);
+    if (stream == (uv_stream_t *)&s->out_pipe) {
+      s->out_closed = 1;
+      if (s->out_open) { s->out_open = 0; uv_close((uv_handle_t *)&s->out_pipe, on_slot_handle_closed); }
+    } else {
+      s->err_closed = 1;
+      if (s->err_open) { s->err_open = 0; uv_close((uv_handle_t *)&s->err_pipe, on_slot_handle_closed); }
+    }
+    pipe_try_finish(s);
+  }
+}
+
+static void on_pipe_exit(uv_process_t *proc, long exit_status, int term_signal) {
+  slot_t *s = proc->data;
+  s->proc_exited = 1;
+  s->exit_status = (int)exit_status;
+  s->term_signal = term_signal;
+  if (s->proc_open) {
+    s->proc_open = 0;
+    uv_close((uv_handle_t *)proc, on_slot_handle_closed);
+  }
+  pipe_try_finish(s);
+}
+
+static void on_pipe_timeout(uv_timer_t *timer) {
+  slot_t *s = timer->data;
+  if (s->proc_exited || !s->proc_open) return;
+  s->pipe_timed_out = 1;
+  s->timed_out = 1;
+  log_warn("pipe seq=%ld: timeout — killing", s->seq);
+  slot_kill(s, SIGKILL);
+  /* a job that hangs without the process (upload) also times out */
+  if (s->pipe_phase == 1) {
+    pipe_try_finish(s);
+  }
+}
+
+static void pipe_verdict(slot_t *s, char *code, size_t csz, char *message, size_t msz) {
+  code[0] = '\0';
+  message[0] = '\0';
+  char detail[4300];
+  detail[0] = '\0';
+  if (s->pipe_stderr_len) {
+    /* trim trailing whitespace of the tail, like the JS client does */
+    size_t n = s->pipe_stderr_len;
+    while (n > 0 && (s->pipe_stderr[n - 1] == '\n' || s->pipe_stderr[n - 1] == ' ' ||
+                     s->pipe_stderr[n - 1] == '\r' || s->pipe_stderr[n - 1] == '\t')) n--;
+    snprintf(detail, sizeof(detail), "\n[stderr] %.*s", (int)n, s->pipe_stderr);
+  }
+  if (s->pipe_timed_out) {
+    snprintf(code, csz, "timeout");
+    snprintf(message, msz, "the command did not finish in time%s", detail);
+  } else if (s->term_signal) {
+    snprintf(code, csz, "killed_by_signal");
+    snprintf(message, msz, "the process was killed by signal %d%s", s->term_signal, detail);
+  } else if (s->exit_status != 0) {
+    snprintf(code, csz, "exit_nonzero");
+    snprintf(message, msz, "exit code %d%s", s->exit_status, detail);
+  }
+}
+
+static void pipe_report(slot_t *s, const char *code, const char *message, int stopped_by_sink) {
+  jbuf_t b;
+  jb_init_arena(&b, &s->arena, 1024);
+  int ok = !code || !*code;
+  jb_puts(&b, "{\"ok\":");
+  jb_puts(&b, ok ? "true" : "false");
+  if (!ok) {
+    jb_puts(&b, ",\"code\":"); jb_json_str(&b, code);
+    jb_puts(&b, ",\"message\":"); jb_json_str(&b, message);
+  }
+  if (s->is_pipe == 1) {
+    char pending[600];
+    snprintf(pending, sizeof(pending), "%s.inprogress", s->pipe_host_path);
+    jb_puts(&b, ",\"pendingPath\":"); jb_json_str(&b, pending);
+  }
+  jb_puts(&b, ",\"results\":[{\"type\":\"text\",\"text\":");
+  jbuf_t payload;
+  jb_init_arena(&payload, &s->arena, 256);
+  jb_printf(&payload, "{\"bytes\":%llu,\"exitCode\":", s->pipe_bytes);
+  if (s->term_signal || s->pipe_timed_out) jb_puts(&payload, "null");
+  else jb_printf(&payload, "%d", s->exit_status);
+  jb_puts(&payload, ",\"stderr\":"); jb_json_str(&payload, s->pipe_stderr);
+  if (stopped_by_sink) jb_puts(&payload, ",\"stoppedBySink\":true");
+  jb_puts(&payload, "}");
+  jb_json_str(&b, payload.data ? payload.data : "{}");
+  jb_puts(&b, "}]}");
+  if (b.oom) {
+    static const char m[] = "{\"ok\":false,\"code\":\"internal\",\"message\":\"out of memory\"}";
+    slot_answer_static(s, m);
+    return;
+  }
+  slot_answer_arena(s, b.data);
+}
+
+static void pipe_try_finish(slot_t *s) {
+  if (s->pipe_phase == 3) return;
+  if (s->pipe_phase == 2 && s->proc_exited && s->err_closed && (s->is_pipe != 1 || s->out_closed)) {
+    s->pipe_phase = 3;
+    char code[64], message[4600];
+    pipe_verdict(s, code, sizeof(code), message, sizeof(message));
+    int stopped = (s->is_pipe == 2 && !code[0] && s->pipe_bytes == 0);
+    if (s->timer_open) {
+      uv_timer_stop(&s->timer);
+      s->timer_started = 0;
+    }
+    if (s->is_pipe == 2) {
+      pipe_report(s, code, message, stopped);
+    } else {
+      /* from: the process is over; decide whether its output goes to the host */
+      int ok = code[0] == '\0';
+      if (ok) {
+        s->pipe_phase = 0;
+        pipe_start_upload(s);
+      } else {
+        pipe_report(s, code, message, 0);
+      }
+    }
+  }
+}
+
+static void pipe_start_upload(slot_t *s) {
+  proto_t *p = s->p;
+  if (s->pipe_phase >= 1) return;
+  s->pipe_phase = 1;
+  /* an unsuccessful process is not uploaded: nothing useful would arrive */
+  char code[64], message[4600];
+  pipe_verdict(s, code, sizeof(code), message, sizeof(message));
+  if (code[0]) {
+    s->pipe_phase = 3;
+    pipe_report(s, code, message, 0);
+    return;
+  }
+  if (s->pipe_tmp) {
+    fflush(s->pipe_tmp);
+    rewind(s->pipe_tmp);
+  }
+  char url[1400], q[128];
+  snprintf(q, sizeof(q), "/v1/upload-file?seq=%ld", s->seq);
+  url_join(url, sizeof(url), p->app->cfg.server, q);
+  struct stat st;
+  long long size = (long long)s->pipe_bytes;
+  (void)st;
+  log_info("command seq=%ld: pipeFromDevice (%lld bytes)", s->seq, size);
+  if (!curlu_upload(p->net, url, p->app->cfg.token, s->pipe_tmp, (size_t)size, NULL,
+                    on_pipe_transfer_done, s)) {
+    s->pipe_phase = 3;
+    pipe_report(s, "transfer_failed", "cannot start the upload", 0);
+  }
+  s->pipe_tmp = NULL; /* the transport owns the file now */
+  s->pipe_phase = 4;  /* upload in flight */
+}
+
+static void pipe_spawn(slot_t *s, int dir) {
+  proto_t *p = s->p;
+  uv_loop_t *loop = p->loop;
+  char *argv[4];
+  argv[0] = "/bin/sh";
+  argv[1] = "-c";
+  argv[2] = s->command;
+  argv[3] = NULL;
+  uv_process_options_t opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.file = argv[0];
+  opts.args = argv;
+  opts.exit_cb = on_pipe_exit;
+  opts.flags = UV_PROCESS_DETACHED;
+  if (s->has_cwd) opts.cwd = s->cwd;
+#ifndef _WIN32
+  opts.env = slot_env_build(s, NULL, 0);
+#endif
+  uv_stdio_container_t stdio[3];
+  memset(stdio, 0, sizeof(stdio));
+  stdio[0].flags = UV_IGNORE;
+  if (dir == 2 && s->pipe_fd >= 0) {
+    stdio[0].flags = UV_INHERIT_FD;
+    stdio[0].data.fd = s->pipe_fd;
+  }
+  if (dir == 1) {
+    stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+    stdio[1].data.stream = (uv_stream_t *)&s->out_pipe;
+  } else {
+    stdio[1].flags = UV_IGNORE;
+  }
+  stdio[2].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+  stdio[2].data.stream = (uv_stream_t *)&s->err_pipe;
+  opts.stdio = stdio;
+  opts.stdio_count = 3;
+
+  uv_timer_init(loop, &s->timer);
+  s->timer.data = s;
+  s->timer_open = 1;
+  s->open_handles++;
+  if (dir == 1) {
+    uv_pipe_init(loop, &s->out_pipe, 0);
+    s->out_pipe.data = s;
+    s->out_open = 1;
+    s->open_handles++;
+  } else {
+    s->out_closed = 1;
+  }
+  uv_pipe_init(loop, &s->err_pipe, 0);
+  s->err_pipe.data = s;
+  s->err_open = 1;
+  s->open_handles++;
+
+  int rc = uv_spawn(loop, &s->proc, &opts);
+  if (rc != 0) {
+    log_warn("pipe seq=%ld: cannot spawn: %s", s->seq, uv_strerror(rc));
+    s->proc_exited = 1;
+    s->err_closed = 1;
+    s->out_closed = 1;
+    s->exit_status = 127;
+    s->pipe_phase = 2;
+    pipe_try_finish(s);
+    return;
+  }
+  s->proc.data = s;
+  s->proc_open = 1;
+  s->open_handles++;
+  s->pipe_phase = 2;
+  if (dir == 2 && s->pipe_tmp) {
+    /* the child holds its own descriptor now */
+    fclose(s->pipe_tmp);
+    s->pipe_tmp = NULL;
+  }
+  uv_read_start((uv_stream_t *)&s->err_pipe, on_pipe_alloc, on_pipe_data);
+  if (dir == 1) uv_read_start((uv_stream_t *)&s->out_pipe, on_pipe_alloc, on_pipe_data);
+  if (s->timeout_s > 0) {
+    uv_timer_start(&s->timer, on_pipe_timeout, (uint64_t)s->timeout_s * 1000, 0);
+    s->timer_started = 1;
+  }
+}
+
+static void on_pipe_transfer_done(curlu_req_t *req, long status, const char *body, size_t len,
+                                  const char *error, void *ud) {
+  slot_t *s = ud;
+  (void)req;
+  (void)body;
+  (void)len;
+  if (error) {
+    pipe_report(s, "transfer_failed", error, 0);
+    return;
+  }
+  if (status != 200) {
+    char code[64];
+    snprintf(code, sizeof(code), "http_%ld", status);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "the server refused (%ld)", status);
+    pipe_report(s, code, msg, 0);
+    return;
+  }
+  if (s->is_pipe == 1) {
+    s->pipe_phase = 3;
+    pipe_report(s, NULL, NULL, 0);
+    return;
+  }
+  /* pipeToDevice: the download is complete — now feed it to the command */
+  s->pipe_phase = 2;
+  if (s->pipe_tmp) {
+    s->pipe_fd = fileno(s->pipe_tmp);
+    if (s->pipe_fd >= 0) {
+      struct stat pst;
+      if (fstat(s->pipe_fd, &pst) == 0) s->pipe_bytes = (unsigned long long)pst.st_size;
+      lseek(s->pipe_fd, 0, SEEK_SET);
+    }
+  }
+  if (s->pipe_fd < 0) {
+    s->pipe_phase = 3;
+    pipe_report(s, "transfer_failed", "no file for stdin", 0);
+    return;
+  }
+  pipe_spawn(s, 2);
+}
+
+static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
+  const jval_t *args = json_obj_get(cmd, "args");
+  const char *command = json_str(json_obj_get(args, "command"), NULL);
+  const char *host_path = json_str(json_obj_get(args, "hostPath"), NULL);
+  char code[64];
+  char msg[256];
+  /* the same argument rules as the JS client */
+  if (!command || !*command) {
+    api_fail(s, "bad_args", "command is required");
+    return;
+  }
+  if (!host_path || !*host_path) {
+    api_fail(s, "bad_args", dir == 1 ? "hostPath is required: where to put the output on the host"
+                                     : "hostPath is required: where to take the data on the host");
+    return;
+  }
+  (void)code; (void)msg;
+  s->is_pipe = dir;
+  snprintf(s->pipe_host_path, sizeof(s->pipe_host_path), "%s", host_path);
+  s->command = arena_strdup(&s->arena, command);
+  const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
+  if (cwd && *cwd) {
+    s->cwd = arena_strdup(&s->arena, cwd);
+    s->has_cwd = 1;
+  } else {
+    const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
+    if (sess && *sess) {
+      char derr[512] = "";
+      char sbuf[PATH_MAX];
+      if (session_dir(p, sess, 1, sbuf, sizeof(sbuf), derr, sizeof(derr)) == 0) {
+        s->cwd = arena_strdup(&s->arena, sbuf);
+        s->has_cwd = s->cwd != NULL;
+      }
+    }
+  }
+  s->timeout_s = 0;
+  const jval_t *tms = json_obj_get(args, "timeoutMs");
+  const jval_t *ts = json_obj_get(args, "timeout");
+  double sec = 0;
+  if (tms && tms->type == J_NUM && tms->num > 0) sec = tms->num / 1000.0;
+  else if (ts && ts->type == J_NUM && ts->num > 0) sec = ts->num;
+  if (sec > 0) s->timeout_s = (int)(sec + 0.5);
+  if (!s->command) {
+    api_fail(s, "internal", "out of memory");
+    return;
+  }
+
+  if (dir == 1) {
+    /* pipeFromDevice: run the command first, spool its stdout, then upload */
+    s->pipe_tmp = pipe_open_tmp(p);
+    if (!s->pipe_tmp) {
+      api_fail(s, "internal", "cannot create the temporary file");
+      return;
+    }
+    log_info("command seq=%ld: pipeFromDevice (timeout=%ds)", s->seq, s->timeout_s);
+    pipe_spawn(s, 1);
+    return;
+  }
+  /* pipeToDevice: download to a temporary file, then run the command on its stdin */
+  s->pipe_tmp = pipe_open_tmp(p);
+  if (!s->pipe_tmp) {
+    api_fail(s, "internal", "cannot create the temporary file");
+    return;
+  }
+  s->pipe_fd = fileno(s->pipe_tmp);
+  /* the transport closes the FILE* it is given: it gets a dup, ours stays open
+     for the child's stdin */
+  FILE *dl = s->pipe_fd >= 0 ? fdopen(dup(s->pipe_fd), "w+b") : NULL;
+  if (!dl) {
+    fclose(s->pipe_tmp);
+    s->pipe_tmp = NULL;
+    api_fail(s, "internal", "cannot prepare the temporary file");
+    return;
+  }
+  s->pipe_phase = 1;
+  char url[1400], q[128];
+  snprintf(q, sizeof(q), "/v1/download-file?seq=%ld", s->seq);
+  url_join(url, sizeof(url), p->app->cfg.server, q);
+  log_info("command seq=%ld: pipeToDevice (timeout=%ds)", s->seq, s->timeout_s);
+  if (!curlu_download(p->net, url, p->app->cfg.token, dl, on_pipe_transfer_done, s)) {
+    api_fail(s, "transfer_failed", "cannot start the download");
+  }
+}
+
 /* ── job: long running processes with an output ring ─────────────────── */
 
 static long long wall_ms(void) {
@@ -2853,6 +3296,15 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->transfer_part[0] = '\0';
   s->transfer_size = 0;
   s->transfer_mode[0] = '\0';
+  s->is_pipe = 0;
+  s->pipe_phase = 0;
+  s->pipe_tmp = NULL;
+  s->pipe_fd = -1;
+  s->pipe_host_path[0] = '\0';
+  s->pipe_bytes = 0;
+  s->pipe_stderr_len = 0;
+  s->pipe_stderr[0] = '\0';
+  s->pipe_timed_out = 0;
   s->flush_wait = 0;
   s->in_open = 0;
   s->started = time(NULL);
@@ -2930,6 +3382,14 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   }
   if (strcmp(api_name, "files-transfer") == 0) {
     handle_transfer(p, s, cmd);
+    return;
+  }
+  if (strcmp(api_name, "shell") == 0 && strcmp(method, "pipeFromDevice") == 0) {
+    handle_pipe(p, s, cmd, 1);
+    return;
+  }
+  if (strcmp(api_name, "shell") == 0 && strcmp(method, "pipeToDevice") == 0) {
+    handle_pipe(p, s, cmd, 2);
     return;
   }
   if (strcmp(api_name, "shell") != 0 || strcmp(method, "exec") != 0) {

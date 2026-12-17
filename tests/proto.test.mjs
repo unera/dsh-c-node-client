@@ -1330,3 +1330,61 @@ test('arenaFile: an unusable path falls back to memory with a warning', async (t
   fake.pushState()
   assert.strictEqual((await r).results[0].text, 'memory-ok')
 })
+
+test('pipeFromDevice streams a command output to the host, pipeToDevice feeds it in', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-pipe-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const sid = fake.apiId('shell')
+
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: sid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  // from: the command's stdout reaches the server, the result names pendingPath
+  const up = fake.waitUpload(701)
+  const res = await call(701, 'pipeFromDevice', { command: 'printf hello-pipe', hostPath: '/host/out.bin' })
+  assert.strictEqual(res.ok, true, JSON.stringify(res))
+  assert.strictEqual(res.pendingPath, '/host/out.bin.inprogress')
+  const payload = JSON.parse(res.results[0].text)
+  assert.strictEqual(payload.bytes, 10)
+  assert.strictEqual(payload.exitCode, 0)
+  const entry = await up
+  assert.strictEqual(entry.raw.toString('utf8'), 'hello-pipe')
+
+  // a non-zero exit is a verdict, not a crash
+  const bad = await call(702, 'pipeFromDevice', { command: 'echo boom >&2; exit 3', hostPath: '/host/bad.bin' })
+  assert.strictEqual(bad.ok, false)
+  assert.strictEqual(bad.code, 'exit_nonzero')
+  assert.match(bad.message, /exit code 3/)
+  assert.match(JSON.parse(bad.results[0].text).stderr, /boom/)
+
+  // to: the server's bytes become the command's stdin
+  fake.downloads.set(703, { content: 'строка-из-сервера', sha256: null })
+  const outFile = join(dir, 'stdin.txt')
+  const res2 = await call(703, 'pipeToDevice', { command: `cat > ${outFile}`, hostPath: '/host/in.bin' })
+  assert.strictEqual(res2.ok, true, JSON.stringify(res2))
+  assert.strictEqual(readFileSync(outFile, 'utf8'), 'строка-из-сервера')
+  assert.strictEqual(JSON.parse(res2.results[0].text).bytes, Buffer.byteLength('строка-из-сервера'))
+
+  // an empty stream is a legitimate result, flagged as stopped by the sink
+  fake.downloads.set(704, { content: '', sha256: null })
+  const res3 = await call(704, 'pipeToDevice', { command: 'cat', hostPath: '/host/empty.bin' })
+  assert.strictEqual(res3.ok, true)
+  assert.strictEqual(JSON.parse(res3.results[0].text).stoppedBySink, true)
+
+  // a non-zero exit is a verdict here too
+  fake.downloads.set(705, { content: 'x', sha256: null })
+  const res4 = await call(705, 'pipeToDevice', { command: 'cat >/dev/null; exit 4', hostPath: '/host/fail.bin' })
+  assert.strictEqual(res4.ok, false)
+  assert.strictEqual(res4.code, 'exit_nonzero')
+})
