@@ -89,6 +89,13 @@ struct proto {
   arena_t scratch; /* bodies and parsed answers of the protocol itself */
   slot_t *slots;
   int slot_count;
+
+  int draining;        /* no new commands: wait for the running ones */
+  int drain_done;
+  proto_drain_cb drain_cb;
+  void *drain_ud;
+  uv_timer_t drain_timer;
+  int drain_timer_open;
 };
 
 /* forward declarations */
@@ -219,6 +226,7 @@ static void ws_dead(proto_t *p, const char *why) {
 /* ── state frame, announce ───────────────────────────────────────────── */
 
 static void send_state(proto_t *p) {
+  if (p->draining) return; /* "I am waiting" would be a lie: we are draining */
   if (!p->ws || !p->app->ws_connected) return;
   char frame[192];
   int n;
@@ -556,6 +564,8 @@ static void slot_close_handles(slot_t *s) {
   if (s->open_handles == 0) slot_finalize_free(s);
 }
 
+static void maybe_drain_done(proto_t *p);
+
 static void slot_finalize_free(slot_t *s) {
   if (s->state != SLOT_CLOSING) return;
   proto_t *p = s->p;
@@ -566,7 +576,10 @@ static void slot_finalize_free(slot_t *s) {
   arena_reset(&s->arena);
   s->state = SLOT_FREE;
   s->result_body = NULL;
-  if (!p->stopped) start_fetch_if_idle(p);
+  if (!p->stopped) {
+    maybe_drain_done(p);
+    start_fetch_if_idle(p);
+  }
 }
 
 static void on_slot_handle_closed(uv_handle_t *h) {
@@ -604,6 +617,10 @@ static void slot_build_result(slot_t *s) {
 
 static void slot_report(slot_t *s) {
   proto_t *p = s->p;
+  if (p->stopped) {
+    slot_close_handles(s); /* exiting: nothing is reported any more */
+    return;
+  }
   if (!s->result_body) slot_build_result(s);
   char url[1024];
   char path[128];
@@ -965,6 +982,7 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
   if (started > 0) {
     send_state(p);
     start_fetch_if_idle(p);
+    maybe_drain_done(p);
     return;
   }
   send_state(p);
@@ -972,6 +990,7 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
     p->wake_pending = 0;
     start_fetch_if_idle(p);
   }
+  maybe_drain_done(p);
 }
 
 static void do_fetch(proto_t *p) {
@@ -999,9 +1018,48 @@ static void do_fetch(proto_t *p) {
 
 static void start_fetch_if_idle(proto_t *p) {
   if (p->stopped || p->fetching || !p->announced) return;
+  if (p->draining) return;
   if (count_free_slots(p) < 1) return;
   p->wake_pending = 0;
   do_fetch(p);
+}
+
+/* ── draining on signals ─────────────────────────────────────────────── */
+
+static void on_drain_timeout(uv_timer_t *timer) {
+  proto_t *p = timer->data;
+  p->drain_timer_open = 0;
+  if (p->drain_done) return;
+  p->drain_done = 1;
+  log_warn("drain timeout: %d command(s) still running, leaving",
+           p->app->commands_running);
+  if (p->drain_cb) p->drain_cb(p->drain_ud);
+}
+
+static void maybe_drain_done(proto_t *p) {
+  if (!p->draining || p->drain_done) return;
+  if (p->fetching || p->app->commands_running > 0) return;
+  p->drain_done = 1;
+  if (p->drain_timer_open) {
+    uv_timer_stop(&p->drain_timer);
+    p->drain_timer_open = 0;
+  }
+  log_info("drained: no commands left");
+  if (p->drain_cb) p->drain_cb(p->drain_ud);
+}
+
+void proto_drain(proto_t *p, double timeout_s, proto_drain_cb cb, void *ud) {
+  if (!p || p->draining) return;
+  p->draining = 1;
+  p->drain_done = 0;
+  p->drain_cb = cb;
+  p->drain_ud = ud;
+  log_info("draining: no new commands%s", timeout_s > 0 ? "" : " (no timeout)");
+  if (timeout_s > 0) {
+    uv_timer_start(&p->drain_timer, on_drain_timeout, (uint64_t)(timeout_s * 1000.0), 0);
+    p->drain_timer_open = 1;
+  }
+  maybe_drain_done(p);
 }
 
 /* ── lifecycle ───────────────────────────────────────────────────────── */
@@ -1051,6 +1109,8 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   p->ping_timer.data = p;
   uv_timer_init(loop, &p->pong_timer);
   p->pong_timer.data = p;
+  uv_timer_init(loop, &p->drain_timer);
+  p->drain_timer.data = p;
   p->last_seen = now_ms(p);
   *out = p;
   if (app->cfg.server[0] && app->cfg.token[0]) {
@@ -1081,6 +1141,8 @@ void proto_stop(proto_t *p) {
   uv_close((uv_handle_t *)&p->retry_timer, NULL);
   uv_close((uv_handle_t *)&p->ping_timer, NULL);
   uv_close((uv_handle_t *)&p->pong_timer, NULL);
+  uv_timer_stop(&p->drain_timer);
+  uv_close((uv_handle_t *)&p->drain_timer, NULL);
   if (p->ws) {
     curlu_ws_t *ws = p->ws;
     p->ws = NULL;
@@ -1090,7 +1152,8 @@ void proto_stop(proto_t *p) {
   for (int i = 0; i < p->slot_count; i++) {
     slot_t *s = &p->slots[i];
     /* only a spawned, still-running child has a pid; an unused slot's pid is 0
-       and kill(0, SIGTERM) would hit the whole process group */
-    if (s->proc_open && !s->proc_exited) uv_process_kill(&s->proc, SIGTERM);
+       and kill(0, ...) would hit the whole process group */
+    if (s->proc_open && !s->proc_exited) uv_process_kill(&s->proc, SIGKILL);
+    if (s->state == SLOT_RUNNING) slot_close_handles(s);
   }
 }

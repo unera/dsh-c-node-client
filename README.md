@@ -59,11 +59,25 @@ client; `DSHNC_HOME` moves the directory. Keys the C client reads so far:
 - `control` — where the local control API listens: `unix:/path` or
   `tcp:127.0.0.1:PORT`; the default is `unix:$XDG_RUNTIME_DIR/c-dshnc.sock`
   (on Windows `tcp:127.0.0.1:0`);
+- `signals` — how long a drain may take:
+  `signals: { int: { timeout: 5.0 }, term: { timeout: 0.2 } }`; a `timeout` of
+  0 or less waits without a limit;
 - `controlToken` — bearer token the control API requires (also
   `CDSHNC_CTL_TOKEN` or `--token`), for the loopback case where unix socket
   permissions do not exist.
 
 A unix socket is created with mode 0600.
+
+## Signals
+
+- **SIGINT** — stop taking new commands, wait for the running ones to finish
+  (at most `signals.int.timeout`, 5 s by default), exit.
+- **SIGTERM** — the same with `signals.term.timeout` (0.2 s by default).
+- **SIGHUP** — stop taking new commands, wait for the running ones without a
+  timeout, then `exec` itself (same PID, fresh process image; Unix only).
+
+While draining the client does not ask for commands and does not send `state`
+("I am waiting" would be a lie); it still answers the control API.
 
 ## Command line
 

@@ -91,6 +91,7 @@ static void write_status(app_t *app, jbuf_t *out) {
   else jb_puts(out, ",\"nodeId\":null");
   jb_printf(out, ",\"commands\":{\"running\":%d,\"slots\":%d}",
             app->commands_running, app->commands_slots);
+  jb_printf(out, ",\"signals\":{\"int\":%g,\"term\":%g}", app->cfg.sigint_timeout, app->cfg.sigterm_timeout);
   jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
   jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
   jb_puts(out, "}");

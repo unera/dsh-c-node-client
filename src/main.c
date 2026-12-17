@@ -1,7 +1,12 @@
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include <uv.h>
 
@@ -14,9 +19,62 @@
 #include "optparse.h"
 #include "mem.h"
 
-static void on_signal(uv_signal_t *handle, int signum) {
-  (void)signum;
-  uv_stop(handle->loop);
+static uv_loop_t *g_loop;
+static proto_t *g_proto;
+static app_t *g_app;
+static char **g_argv;
+static int g_draining = 0;
+
+static void after_drain_exit(void *ud) {
+  (void)ud;
+  uv_stop(g_loop);
+}
+
+#ifndef _WIN32
+static void after_drain_exec(void *ud) {
+  (void)ud;
+  log_info("SIGHUP: draining done, executing %s again", g_argv[0]);
+  execvp(g_argv[0], g_argv);
+  log_error("SIGHUP: exec %s failed: %s", g_argv[0], strerror(errno));
+  uv_stop(g_loop);
+}
+#endif
+
+static void on_sigint(uv_signal_t *handle, int signum) {
+  (void)handle;
+  if (g_draining) {
+    log_warn("signal %d ignored: already draining", signum);
+    return;
+  }
+  g_draining = 1;
+  log_info("SIGINT: no new commands, draining up to %.2f s", g_app->cfg.sigint_timeout);
+  proto_drain(g_proto, g_app->cfg.sigint_timeout, after_drain_exit, NULL);
+}
+
+static void on_sigterm(uv_signal_t *handle, int signum) {
+  (void)handle;
+  if (g_draining) {
+    log_warn("signal %d ignored: already draining", signum);
+    return;
+  }
+  g_draining = 1;
+  log_info("SIGTERM: no new commands, draining up to %.2f s", g_app->cfg.sigterm_timeout);
+  proto_drain(g_proto, g_app->cfg.sigterm_timeout, after_drain_exit, NULL);
+}
+
+static void on_sighup(uv_signal_t *handle, int signum) {
+  (void)handle;
+  if (g_draining) {
+    log_warn("signal %d ignored: already draining", signum);
+    return;
+  }
+  g_draining = 1;
+#ifdef _WIN32
+  log_warn("SIGHUP: not supported on this platform");
+#else
+  log_info("SIGHUP: no new commands, waiting for the running ones, then exec self");
+  proto_drain(g_proto, 0, after_drain_exec, NULL);
+#endif
 }
 
 static void usage(FILE *out) {
@@ -148,25 +206,40 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  uv_signal_t sigint, sigterm;
+  g_loop = &loop;
+  g_proto = proto;
+  g_app = &app;
+  g_argv = argv;
+
+  uv_signal_t sigint, sigterm, sighup;
   uv_signal_init(&loop, &sigint);
-  uv_signal_start(&sigint, on_signal, SIGINT);
+  uv_signal_start(&sigint, on_sigint, SIGINT);
   uv_signal_init(&loop, &sigterm);
-  uv_signal_start(&sigterm, on_signal, SIGTERM);
+  uv_signal_start(&sigterm, on_sigterm, SIGTERM);
+#ifdef SIGHUP
+  uv_signal_init(&loop, &sighup);
+  uv_signal_start(&sighup, on_sighup, SIGHUP);
+#endif
 
   printf("listening %s\n", app.listen_address);
   fflush(stdout);
 
   uv_run(&loop, UV_RUN_DEFAULT);
 
+  /* The loop is over: stop taking new work, kill what is still running, let
+     the loop finish closing its handles and leave. */
   proto_stop(proto);
   http_server_close(srv);
   uv_signal_stop(&sigint);
   uv_signal_stop(&sigterm);
   uv_close((uv_handle_t *)&sigint, NULL);
   uv_close((uv_handle_t *)&sigterm, NULL);
+#ifdef SIGHUP
+  uv_signal_stop(&sighup);
+  uv_close((uv_handle_t *)&sighup, NULL);
+#endif
   uv_run(&loop, UV_RUN_DEFAULT);
-  if (proto) proto_final_free(proto);
+  proto_final_free(proto);
   uv_run(&loop, UV_RUN_DEFAULT);
   free(srv);
   uv_loop_close(&loop);

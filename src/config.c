@@ -74,6 +74,15 @@ static void take_roots(yaml_document_t *doc, const yaml_node_t *map, config_t *c
   }
 }
 
+static void take_signals(yaml_document_t *doc, const yaml_node_t *root, config_t *cfg) {
+  const yaml_node_t *sig = map_get(doc, root, "signals");
+  if (!sig || sig->type != YAML_MAPPING_NODE) return;
+  const char *v = scalar_of(map_get(doc, map_get(doc, sig, "int"), "timeout"));
+  if (v) cfg->sigint_timeout = strtod(v, NULL);
+  v = scalar_of(map_get(doc, map_get(doc, sig, "term"), "timeout"));
+  if (v) cfg->sigterm_timeout = strtod(v, NULL);
+}
+
 static void take_policy_rules(yaml_document_t *doc, const yaml_node_t *rules, config_t *cfg) {
   if (!rules || rules->type != YAML_MAPPING_NODE) return;
   take_scalar(doc, rules, "max", cfg->max, sizeof(cfg->max));
@@ -123,6 +132,7 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     cfg->ping_interval = take_int(&doc, root, "pingInterval", cfg->ping_interval);
     cfg->max_ping_interval_factor = take_int(&doc, root, "maxPingIntervalFactor", cfg->max_ping_interval_factor);
     take_roots(&doc, root, cfg);
+    take_signals(&doc, root, cfg);
 
     /* the old shape: `policy: {url: {rules}}` — flatten it, like the JS client */
     const yaml_node_t *policy = map_get(&doc, root, "policy");
@@ -246,6 +256,8 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   copy_str(cfg->base, sizeof(cfg->base), "rw");
   copy_str(cfg->approver, sizeof(cfg->approver), "none");
   cfg->max_concurrent = 5;
+  cfg->sigint_timeout = 5.0;
+  cfg->sigterm_timeout = 0.2;
   cfg->arena_bytes = 1024 * 1024;
   cfg->control_slots = 5;
   cfg->ping_interval = 0;

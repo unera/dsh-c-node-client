@@ -477,3 +477,96 @@ test('own memory does not grow over repeated exchanges', async (t) => {
   assert.strictEqual(after.bytes, steady.bytes, `bytes grew: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
   assert.strictEqual(after.allocs, steady.allocs, `own malloc happened at runtime: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
 })
+
+test('SIGINT waits for the running command and no new commands are taken', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { child, ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const resultPromise = fake.waitResult(71)
+  fake.queue.push({
+    seq: 71, api: 1, method: 'exec',
+    args: { command: 'sleep 0.4; printf done' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 71
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'command running')
+
+  const fetchesBefore = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
+  const signalledAt = Date.now()
+  child.kill('SIGINT')
+  await sleep(100)
+  // the server pushes state while the client drains: it must not fetch
+  fake.pushState()
+  await sleep(150)
+  assert.strictEqual(fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length, fetchesBefore)
+
+  const result = await resultPromise
+  assert.strictEqual(result.results[0].text, 'done')
+  const code = await exited
+  assert.strictEqual(code, 0)
+  const elapsed = Date.now() - signalledAt
+  assert.ok(elapsed >= 350 && elapsed < 1500, `unexpected drain time ${elapsed} ms`)
+})
+
+test('SIGTERM drain timeout comes from the config (signals.term.timeout)', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake, { signals: '\n  int:\n    timeout: 5.0\n  term:\n    timeout: 0.2' })
+  const { child, ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const st = await status(home.sock)
+  assert.strictEqual(st.signals.term, 0.2)
+  assert.strictEqual(st.signals.int, 5.0)
+
+  fake.queue.push({
+    seq: 72, api: 1, method: 'exec',
+    args: { command: 'sleep 5' }, timeout: 20, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 72
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'command running')
+
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
+  const signalledAt = Date.now()
+  child.kill('SIGTERM')
+  const code = await exited
+  const elapsed = Date.now() - signalledAt
+  assert.strictEqual(code, 0)
+  assert.ok(elapsed < 1200, `SIGTERM took too long: ${elapsed} ms`)
+})
+
+test('SIGHUP waits for the running command, then re-executes itself with the same pid', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { child, ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const pidBefore = (await status(home.sock)).pid
+  const announcesBefore = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length
+
+  const resultPromise = fake.waitResult(73)
+  fake.queue.push({
+    seq: 73, api: 1, method: 'exec',
+    args: { command: 'sleep 0.3; printf before-hup' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 73
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'command running')
+
+  child.kill('SIGHUP')
+  const result = await resultPromise
+  assert.strictEqual(result.results[0].text, 'before-hup')
+
+  // the new image announces again, with the same pid
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore, 're-announce after HUP', 5000)
+  const st = await status(home.sock)
+  assert.strictEqual(st.pid, pidBefore)
+  await waitFor(() => fake.connections >= 2, 'new websocket after HUP', 5000)
+})
