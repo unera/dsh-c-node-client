@@ -28,7 +28,10 @@ a `state` frame), never recomputed by the client.
 - `shell.exec`: stdout/stderr clipped at 48 KiB with a marker showing the real
   size, stderr marked `[stderr] `, `stdin` fed to the command, `#INTERNAL.CANCEL`
   kills the running process group, `#INTERNAL.FLUSH` is a real barrier,
-  `#INTERNAL.APPROVE` runs the local approver tool from `ask.local`;
+  `#INTERNAL.APPROVE` runs the local approver tool from `ask.local`; sandbox
+  `ro`/`rw` runs under `bwrap` (the same profile as the JS client: host
+  read-only, no network, `rw` binds the allowed roots and `/tmp`), `full` runs
+  as is, and the result report says which mode was enforced;
 - `session`: `chdir`, `mkdir`, `cwd`, `id`, `version`, `ping` (rules `flushAround`
   for chdir and `timing` for ping in announce's `applyRules`); session directories
   are kept in `<home>/c-dshnc.sessions`;
@@ -49,9 +52,9 @@ a `state` frame), never recomputed by the client.
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
-Not yet: the sandbox (any command with a mode other than `full` is refused with
-`sandbox_unavailable`), the other plugins (files, job, session, approvals),
-file transfer, and the local GUI itself.
+Not yet: `job`, file transfer (`pipeFromDevice`/`pipeToDevice`,
+`copyFromDevice`/`copyToDevice`), `files.sha256`, `/v1/events`, `/v1/naming`,
+and the local GUI itself.
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer

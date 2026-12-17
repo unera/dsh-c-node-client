@@ -55,6 +55,7 @@ typedef struct slot {
   char *cwd;
   int has_cwd;
   int timeout_s;
+  char sandbox_mode[8];
   time_t started;
   char *stdin_data;
   size_t stdin_len;
@@ -156,6 +157,8 @@ static void slot_close_handles(slot_t *s);
 static void state_save(proto_t *p);
 static void state_load(proto_t *p);
 static void slot_answer_static(slot_t *s, const char *body);
+static int canonical_path(const char *input, char *out, size_t sz);
+static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, int allow_root);
 
 static uint64_t now_ms(proto_t *p) {
   return uv_now(p->loop);
@@ -802,6 +805,11 @@ static void slot_build_result(slot_t *s) {
     else jb_printf(&report, "{\"code\":%d,\"signal\":null", s->exit_status);
     jb_puts(&report, ",\"cwd\":");
     jb_json_str(&report, cwd);
+    jb_puts(&report, ",\"sandbox\":{\"mode\":");
+    jb_json_str(&report, s->sandbox_mode[0] ? s->sandbox_mode : "full");
+    jb_puts(&report, ",\"enforcement\":");
+    jb_json_str(&report, s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0 ? "bwrap" : "none");
+    jb_puts(&report, "}");
     jb_puts(&report, "}");
     jb_json_str(&b, report.data ? report.data : "{}");
     jb_puts(&b, "}]}");
@@ -1077,13 +1085,16 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
   s->timer_started = 1;
 }
 
-static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s) {
+static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s,
+                           const char *sandbox_mode) {
+  proto_t *p = s->p;
   s->command = arena_strdup(&s->arena, command);
   if (cwd && *cwd) {
     s->cwd = arena_strdup(&s->arena, cwd);
     s->has_cwd = 1;
   }
   s->timeout_s = timeout_s > 0 ? timeout_s : 60;
+  snprintf(s->sandbox_mode, sizeof(s->sandbox_mode), "%s", sandbox_mode && *sandbox_mode ? sandbox_mode : "full");
   if (!s->command) {
     s->spawn_failed = 1;
     s->proc_exited = 1;
@@ -1092,13 +1103,56 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     slot_try_finish(s);
     return;
   }
-  char *argv[4];
-  argv[0] = "/bin/sh";
-  argv[1] = "-c";
-  argv[2] = s->command;
-  argv[3] = NULL;
+  /* ro/rw run under bwrap (the same profile the JS client uses): the host is
+     read-only, the network is cut off, rw adds the allowed roots and /tmp */
+  int sandboxed = strcmp(s->sandbox_mode, "full") != 0;
+  int cap = 64;
+  char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
+  if (!argv) {
+    s->spawn_failed = 1;
+    s->proc_exited = 1;
+    s->out_closed = 1;
+    s->err_closed = 1;
+    slot_try_finish(s);
+    return;
+  }
+  int ac = 0;
+  if (sandboxed) {
+    static const char *pre[] = {
+      "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-net",
+      "--proc", "/proc", "--die-with-parent"
+    };
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) argv[ac++] = (char *)pre[i];
+    if (strcmp(s->sandbox_mode, "rw") == 0) {
+      argv[ac++] = (char *)"--tmpfs";
+      argv[ac++] = (char *)"/tmp";
+      char roots[16][1024];
+      int rcount = 0;
+      collect_roots(p, roots, 16, &rcount, 0);
+      if (rcount == 0 && p->app->cfg.workdir[0]) {
+        canonical_path(p->app->cfg.workdir, roots[0], sizeof(roots[0]));
+        rcount = 1;
+      }
+      for (int i = 0; i < rcount && ac + 4 < cap; i++) {
+        char *r = arena_strdup(&s->arena, roots[i]);
+        if (!r) continue;
+        argv[ac++] = (char *)"--bind";
+        argv[ac++] = r;
+        argv[ac++] = r;
+      }
+    }
+    if (s->has_cwd && ac + 3 < cap) {
+      argv[ac++] = (char *)"--chdir";
+      argv[ac++] = s->cwd;
+    }
+    argv[ac++] = (char *)"--";
+  }
+  argv[ac++] = (char *)"/bin/sh";
+  argv[ac++] = (char *)"-c";
+  argv[ac++] = s->command;
+  argv[ac] = NULL;
   char **env = slot_env_build(s, NULL, 0);
-  slot_spawn(s, argv, env, s->has_cwd ? s->cwd : NULL, s->stdin_data, s->stdin_len);
+  slot_spawn(s, argv, env, sandboxed ? NULL : (s->has_cwd ? s->cwd : NULL), s->stdin_data, s->stdin_len);
 }
 
 /* ── #INTERNAL.APPROVE: ask the human on this machine ────────────────── */
@@ -2150,8 +2204,9 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   }
   const jval_t *sb = json_obj_get(cmd, "sandbox");
   const char *mode = json_str(json_obj_get(sb, "mode"), "full");
-  if (mode && strcmp(mode, "full") != 0) {
-    slot_answer_static(s, "{\"ok\":false,\"code\":\"sandbox_unavailable\",\"message\":\"c-dshnc has no sandbox: only mode full is supported\"}");
+  if (!mode || !*mode) mode = "full";
+  if (strcmp(mode, "full") != 0 && strcmp(mode, "rw") != 0 && strcmp(mode, "ro") != 0) {
+    api_fail(s, "bad_args", "unknown sandbox mode");
     return;
   }
   const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
@@ -2173,8 +2228,8 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     s->stdin_len = strlen(stdin_data);
     s->stdin_data = arena_strdup(&s->arena, stdin_data);
   }
-  log_info("command seq=%ld: exec (timeout=%ds)", s->seq, timeout_s > 0 ? timeout_s : 60);
-  slot_start_exec(s, command, cwd, timeout_s);
+  log_info("command seq=%ld: exec (timeout=%ds, sandbox=%s)", s->seq, timeout_s > 0 ? timeout_s : 60, mode);
+  slot_start_exec(s, command, cwd, timeout_s, mode);
 }
 
 static int count_free_slots(proto_t *p) {

@@ -308,29 +308,43 @@ test('a command is fetched, executed, reported and closed', async (t) => {
   assert.ok(fetches.length >= 2)
 })
 
-test('a command with a sandbox mode other than full is refused honestly', async (t) => {
+test('a sandboxed command runs under bwrap: ro reads, rw writes only inside the roots', async (t) => {
   const fake = await new FakeNode().start(t)
-  const home = makeHome(t, fake)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-sb-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
   const { ready } = startClient(t, home)
   await ready
   await waitFor(() => fake.connections >= 1, 'websocket connection')
   await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
 
-  const resultPromise = fake.waitResult(44)
+  // rw: writing inside the root works, writing outside does not
+  const r1 = fake.waitResult(44)
   fake.queue.push({
-    seq: 44,
-    api: 1,
-    method: 'exec',
-    args: { command: 'echo no' },
-    timeout: 10,
-    sandbox: { mode: 'rw' },
+    seq: 44, api: 1, method: 'exec',
+    args: { command: `printf inside > ${dir}/w.txt && cat ${dir}/w.txt && (touch /etc/cdshnc-sb-test 2>/dev/null && echo wrote-etc || echo denied-etc)` },
+    timeout: 10, sandbox: { mode: 'rw' },
   })
   fake.maxCommandno = 44
   fake.pushState()
+  const res1 = await r1
+  assert.strictEqual(res1.ok, true)
+  assert.strictEqual(res1.results[0].text, 'insidedenied-etc\n')
+  const report = JSON.parse(res1.results.at(-1).text)
+  assert.strictEqual(report.sandbox.mode, 'rw')
+  assert.strictEqual(report.sandbox.enforcement, 'bwrap')
 
-  const result = await resultPromise
-  assert.strictEqual(result.ok, false)
-  assert.strictEqual(result.code, 'sandbox_unavailable')
+  // ro: even the root is read-only
+  const r2 = fake.waitResult(45)
+  fake.queue.push({
+    seq: 45, api: 1, method: 'exec',
+    args: { command: `(touch ${dir}/no 2>/dev/null && echo wrote || echo denied)` },
+    timeout: 10, sandbox: { mode: 'ro' },
+  })
+  fake.maxCommandno = 45
+  fake.pushState()
+  const res2 = await r2
+  assert.strictEqual(res2.results[0].text, 'denied\n')
 })
 
 test('4409 closes the socket and the client re-announces with epoch null', async (t) => {
