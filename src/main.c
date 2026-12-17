@@ -16,6 +16,7 @@
 #include "config.h"
 #include "log.h"
 #include "proto.h"
+#include "connect.h"
 #include "optparse.h"
 #include "mem.h"
 
@@ -120,6 +121,33 @@ static void usage(FILE *out) {
 }
 
 int main(int argc, char **argv) {
+  /* `c-dshnc connect <link|url> [--name <name>]` — pairing/enrollment, then exit */
+  if (argc >= 2 && strcmp(argv[1], "connect") == 0) {
+    const char *target = NULL;
+    const char *name = NULL;
+    for (int i = 2; i < argc; i++) {
+      if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+        name = argv[++i];
+      } else if (!target) {
+        target = argv[i];
+      } else {
+        fprintf(stderr, "c-dshnc: unexpected argument %s\n", argv[i]);
+        return 2;
+      }
+    }
+    if (!target) {
+      fprintf(stderr, "usage: c-dshnc connect <pair-link|server-url> [--name <name>]\n");
+      return 2;
+    }
+    log_init(LOG_INFO);
+    char err[512] = "";
+    if (connect_cmd(target, name, err, sizeof(err)) != 0) {
+      fprintf(stderr, "c-dshnc: %s\n", err);
+      return 1;
+    }
+    return 0;
+  }
+
   char listen_spec[512] = "";
   char config_file[1024] = "";
   char token[512] = "";

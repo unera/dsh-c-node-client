@@ -15,6 +15,7 @@ c-dshnc: \
   CMakeFiles/c-dshnc.dir/src/arena.c.o \
   CMakeFiles/c-dshnc.dir/src/curl_uv.c.o \
   CMakeFiles/c-dshnc.dir/src/proto.c.o \
+  CMakeFiles/c-dshnc.dir/src/connect.c.o \
   /usr/lib/x86_64-linux-gnu/libyaml.so \
   /usr/lib/x86_64-linux-gnu/libcurl.so \
   /usr/lib/x86_64-linux-gnu/libuv.so \
@@ -106,6 +107,8 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o:
 
 CMakeFiles/c-dshnc.dir/src/proto.c.o:
+
+CMakeFiles/c-dshnc.dir/src/connect.c.o:
 
 /usr/lib/x86_64-linux-gnu/libyaml.so:
 

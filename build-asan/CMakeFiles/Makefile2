@@ -85,12 +85,12 @@ clean: CMakeFiles/c-dshnc.dir/clean
 CMakeFiles/c-dshnc.dir/all:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/depend
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/build
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=1,2,3,4,5,6,7,8,9,10,11,12 "Built target c-dshnc"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=1,2,3,4,5,6,7,8,9,10,11,12,13 "Built target c-dshnc"
 .PHONY : CMakeFiles/c-dshnc.dir/all
 
 # Build rule for subdir invocation for target.
 CMakeFiles/c-dshnc.dir/rule: cmake_check_build_system
-	$(CMAKE_COMMAND) -E cmake_progress_start /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles 12
+	$(CMAKE_COMMAND) -E cmake_progress_start /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles 13
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/Makefile2 CMakeFiles/c-dshnc.dir/all
 	$(CMAKE_COMMAND) -E cmake_progress_start /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles 0
 .PHONY : CMakeFiles/c-dshnc.dir/rule
@@ -102,7 +102,7 @@ c-dshnc: CMakeFiles/c-dshnc.dir/rule
 # codegen rule for target.
 CMakeFiles/c-dshnc.dir/codegen:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/codegen
-	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=1,2,3,4,5,6,7,8,9,10,11,12 "Finished codegen for target c-dshnc"
+	@$(CMAKE_COMMAND) -E cmake_echo_color "--switch=$(COLOR)" --progress-dir=/home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles --progress-num=1,2,3,4,5,6,7,8,9,10,11,12,13 "Finished codegen for target c-dshnc"
 .PHONY : CMakeFiles/c-dshnc.dir/codegen
 
 # clean rule for target.

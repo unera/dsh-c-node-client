@@ -716,3 +716,30 @@ test('client_epoch survives a restart of the client', async (t) => {
   )
   assert.strictEqual(a2.body.client_epoch, 2)
 })
+
+test('FLUSH is a barrier: it answers only after the running commands finish', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const work = fake.waitResult(91)
+  const barrier = fake.waitResult(92)
+  const order = []
+  work.then(() => order.push('work'))
+  barrier.then(() => order.push('flush'))
+  fake.queue.push(
+    { seq: 91, api: 1, method: 'exec', args: { command: 'sleep 0.4; printf worked' }, timeout: 10, sandbox: { mode: 'full' } },
+    { seq: 92, api: -1, method: '#INTERNAL.FLUSH', args: {}, timeout: 10 },
+  )
+  fake.maxCommandno = 92
+  fake.pushState()
+
+  const [rw, rb] = await Promise.all([work, barrier])
+  assert.strictEqual(rw.results[0].text, 'worked')
+  assert.strictEqual(rb.ok, true)
+  assert.match(rb.results[0].text, /"flushed":true/)
+  assert.deepStrictEqual(order, ['work', 'flush'])
+})

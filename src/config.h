@@ -26,6 +26,7 @@ typedef struct config {
 
   /* the node's own rules, the same names as in config.yaml */
   char name[128];
+  char id[128];             /* the node uuid: survives pairing and re-pairing */
   char workdir[1024];
   char roots[CDSHNC_MAX_ROOTS][1024];
   int root_count;

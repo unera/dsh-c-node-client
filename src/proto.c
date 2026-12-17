@@ -45,6 +45,7 @@ typedef struct slot {
   size_t out_total;
   size_t err_total;
   int cancelled;
+  int flush_wait; /* a #INTERNAL.FLUSH barrier waiting for the other slots */
 
   uv_process_t proc;
   uv_pipe_t out_pipe;
@@ -125,6 +126,7 @@ static void slot_finalize_free(slot_t *s);
 static void slot_close_handles(slot_t *s);
 static void state_save(proto_t *p);
 static void state_load(proto_t *p);
+static void slot_answer_static(slot_t *s, const char *body);
 
 static uint64_t now_ms(proto_t *p) {
   return uv_now(p->loop);
@@ -596,6 +598,17 @@ static void slot_close_handles(slot_t *s) {
 
 static void maybe_drain_done(proto_t *p);
 
+static void flush_check(proto_t *p) {
+  if (p->stopped) return;
+  for (int i = 0; i < p->slot_count; i++) {
+    slot_t *s = &p->slots[i];
+    if (!s->flush_wait) continue;
+    if (p->app->commands_running > 1) continue;
+    s->flush_wait = 0;
+    slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"flushed\\\":true}\"}]}");
+  }
+}
+
 static void slot_finalize_free(slot_t *s) {
   if (s->state != SLOT_CLOSING) return;
   proto_t *p = s->p;
@@ -606,6 +619,7 @@ static void slot_finalize_free(slot_t *s) {
   arena_reset(&s->arena);
   s->state = SLOT_FREE;
   s->result_body = NULL;
+  flush_check(p);
   if (!p->stopped) {
     maybe_drain_done(p);
     start_fetch_if_idle(p);
@@ -933,6 +947,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->out_total = 0;
   s->err_total = 0;
   s->cancelled = 0;
+  s->flush_wait = 0;
   s->in_open = 0;
   s->state = SLOT_RUNNING;
   const jval_t *seq_v = json_obj_get(cmd, "seq");
@@ -954,7 +969,12 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
 
   const char *method = json_str(json_obj_get(cmd, "method"), "");
   if (strcmp(method, "#INTERNAL.FLUSH") == 0) {
-    slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"flushed\\\":true}\"}]}");
+    /* a barrier: it takes a slot itself and waits for everybody except itself */
+    if (p->app->commands_running <= 1) {
+      slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"flushed\\\":true}\"}]}");
+    } else {
+      s->flush_wait = 1;
+    }
     return;
   }
   if (strcmp(method, "#INTERNAL.CANCEL") == 0) {

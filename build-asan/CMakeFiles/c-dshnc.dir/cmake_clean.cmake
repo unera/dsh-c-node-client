@@ -4,6 +4,8 @@ file(REMOVE_RECURSE
   "CMakeFiles/c-dshnc.dir/src/arena.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/config.c.o"
   "CMakeFiles/c-dshnc.dir/src/config.c.o.d"
+  "CMakeFiles/c-dshnc.dir/src/connect.c.o"
+  "CMakeFiles/c-dshnc.dir/src/connect.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/curl_uv.c.o"
   "CMakeFiles/c-dshnc.dir/src/curl_uv.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/http.c.o"

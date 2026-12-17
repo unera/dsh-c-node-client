@@ -51,6 +51,7 @@ add_executable(c-dshnc
   src/arena.c
   src/curl_uv.c
   src/proto.c
+  src/connect.c
 )
 if (CURL_NEEDS_INCLUDE)
   target_include_directories(c-dshnc PRIVATE ${CURL_INCLUDE_DIR})

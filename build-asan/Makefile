@@ -232,6 +232,30 @@ src/config.c.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/config.c.s
 .PHONY : src/config.c.s
 
+src/connect.o: src/connect.c.o
+.PHONY : src/connect.o
+
+# target to build an object file
+src/connect.c.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/connect.c.o
+.PHONY : src/connect.c.o
+
+src/connect.i: src/connect.c.i
+.PHONY : src/connect.i
+
+# target to preprocess a source file
+src/connect.c.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/connect.c.i
+.PHONY : src/connect.c.i
+
+src/connect.s: src/connect.c.s
+.PHONY : src/connect.s
+
+# target to generate assembly for a file
+src/connect.c.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/connect.c.s
+.PHONY : src/connect.c.s
+
 src/curl_uv.o: src/curl_uv.c.o
 .PHONY : src/curl_uv.o
 
@@ -468,6 +492,9 @@ help:
 	@echo "... src/config.o"
 	@echo "... src/config.i"
 	@echo "... src/config.s"
+	@echo "... src/connect.o"
+	@echo "... src/connect.i"
+	@echo "... src/connect.s"
 	@echo "... src/curl_uv.o"
 	@echo "... src/curl_uv.i"
 	@echo "... src/curl_uv.s"

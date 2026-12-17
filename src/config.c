@@ -120,6 +120,7 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
   if (root && root->type == YAML_MAPPING_NODE) {
     take_scalar(&doc, root, "server", cfg->server, sizeof(cfg->server));
     take_scalar(&doc, root, "name", cfg->name, sizeof(cfg->name));
+    take_scalar(&doc, root, "id", cfg->id, sizeof(cfg->id));
     take_scalar(&doc, root, "workdir", cfg->workdir, sizeof(cfg->workdir));
     take_scalar(&doc, root, "max", cfg->max, sizeof(cfg->max));
     take_scalar(&doc, root, "base", cfg->base, sizeof(cfg->base));
