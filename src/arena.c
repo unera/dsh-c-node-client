@@ -29,6 +29,18 @@ int arena_init(arena_t *a, size_t size) {
   return 1;
 }
 
+int arena_init_plain(arena_t *a, size_t size) {
+  if (!a) return 0;
+  if (size < 1024) size = 1024;
+  a->backed = 0;
+  a->base = malloc(size);
+  if (!a->base) return 0;
+  a->size = size;
+  a->used = 0;
+  a->peak = 0;
+  return 1;
+}
+
 void arena_destroy(arena_t *a) {
   if (!a) return;
   if (!a->backed) free(a->base);

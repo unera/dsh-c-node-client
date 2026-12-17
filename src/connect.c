@@ -8,7 +8,9 @@
 #include <uv.h>
 #include <yaml.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "arena.h"
@@ -126,6 +128,10 @@ static int parse_connect_url(const char *input, char *base, size_t bsz, char *co
 
   /* path: after the host, strip /pair or /enroll, default to /dsh-nodes */
   const char *host_start = scheme_end + 3;
+  if ((size_t)(input + prefix_len - host_start) < 0 || input + prefix_len < host_start) {
+    snprintf(err, errsz, "bad URL: %s", input);
+    return -1;
+  }
   const char *path_start = memchr(host_start, '/', (size_t)(input + prefix_len - host_start));
   char path[1024];
   if (path_start && path_start < input + prefix_len) {
@@ -246,12 +252,17 @@ static int config_set_key(const char *path, const char *key, const char *value, 
 
   char tmp[1200];
   snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  FILE *w = fopen(tmp, "wb");
+  struct stat st_old;
+  mode_t mode = (stat(path, &st_old) == 0) ? (st_old.st_mode & 0777) : 0600;
+  int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  FILE *w = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
   if (!w) {
+    if (wfd >= 0) close(wfd);
     snprintf(err, errsz, "cannot write %s", tmp);
     jb_free(&out);
     return -1;
   }
+  fchmod(wfd, mode);
   if (out.data) fwrite(out.data, 1, out.len, w);
   fclose(w);
   jb_free(&out);
@@ -346,18 +357,18 @@ static int credentials_save(const char *path, const char *url, const char *token
   }
   char tmp[1200];
   snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  FILE *w = fopen(tmp, "wb");
+  int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  FILE *w = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
   if (!w) {
+    if (wfd >= 0) close(wfd);
     snprintf(err, errsz, "cannot write %s", tmp);
     jb_free(&out);
     return -1;
   }
+  fchmod(wfd, 0600);
   if (out.data) fwrite(out.data, 1, out.len, w);
   fclose(w);
   jb_free(&out);
-#ifndef _WIN32
-  chmod(tmp, 0600);
-#endif
   if (rename(tmp, path) != 0) {
     snprintf(err, errsz, "cannot replace %s", path);
     return -1;
@@ -382,15 +393,10 @@ static void random_hex(char *out, size_t bytes) {
 }
 
 static void save_all(const config_t *cfg, const char *base, const char *token, const char *uuid,
-                     char *err, size_t errsz) {
-  char cfg_path[1200];
-  snprintf(cfg_path, sizeof(cfg_path), "%s", cfg->config_path);
-  config_set_key(cfg_path, "server", base, err, errsz);
-  if (uuid && *uuid) {
-    char id_path[1200];
-    snprintf(id_path, sizeof(id_path), "%s", cfg_path);
-    config_set_key(id_path, "id", uuid, err, errsz);
-  }
+                     const char *name, char *err, size_t errsz) {
+  config_set_key(cfg->config_path, "server", base, err, errsz);
+  if (uuid && *uuid) config_set_key(cfg->config_path, "id", uuid, err, errsz);
+  if (name && *name) config_set_key(cfg->config_path, "name", name, err, errsz);
   credentials_save(cfg->credentials_path, base, token, err, errsz);
 }
 
@@ -445,7 +451,7 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
       if (r.status == 200 && root) {
         const char *token = json_str(json_obj_get(root, "token"), NULL);
         if (token) {
-          save_all(&cfg, base, token, uuid, err, errsz);
+          save_all(&cfg, base, token, uuid, node_name, err, errsz);
           if (!err[0]) {
             printf("paired: node=%ld alias=%s\n",
                    (long)(json_obj_get(root, "node") && json_obj_get(root, "node")->type == J_NUM
@@ -500,7 +506,7 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
           jval_t *root = json_parse(&a, r.body, &perr);
           const char *token = root ? json_str(json_obj_get(root, "token"), NULL) : NULL;
           if (token) {
-            save_all(&cfg, base, token, uuid, err, errsz);
+            save_all(&cfg, base, token, uuid, node_name, err, errsz);
             if (!err[0]) {
               printf("approved: server=%s\n", base);
               rc = 0;
@@ -520,9 +526,8 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
     }
   }
 
-  curlu_close(net);
+  curlu_close(net); /* frees the transport itself when its handles are closed */
   uv_run(&loop, UV_RUN_DEFAULT);
-  free(net);
   uv_loop_close(&loop);
   return rc;
 }

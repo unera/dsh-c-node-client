@@ -21,6 +21,8 @@ typedef struct arena {
 
 /** One allocation of `size` bytes for the whole lifetime; 0 on failure. */
 int arena_init(arena_t *a, size_t size);
+/** An arena that never touches the backing region (temporary, freed by destroy). */
+int arena_init_plain(arena_t *a, size_t size);
 void arena_destroy(arena_t *a);
 /** Reset: everything allocated from it is gone, capacity stays. */
 void arena_reset(arena_t *a);

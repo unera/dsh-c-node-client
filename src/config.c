@@ -275,7 +275,7 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   cfg->approval_ttl_seconds = 86400;
   cfg->sigint_timeout = 5.0;
   cfg->sigterm_timeout = 0.2;
-  cfg->arena_bytes = 1024 * 1024;
+  cfg->arena_bytes = 2 * 1024 * 1024;
   cfg->control_slots = 5;
   cfg->ping_interval = 0;
   cfg->max_ping_interval_factor = 0;
@@ -288,6 +288,12 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   const char *ctl_token = getenv("CDSHNC_CTL_TOKEN");
   if (ctl_token && *ctl_token) copy_str(cfg->control_token, sizeof(cfg->control_token), ctl_token);
 
+  if (cfg->max_concurrent < 1) cfg->max_concurrent = 1;
+  if (cfg->max_concurrent > 64) cfg->max_concurrent = 64;
+  if (cfg->arena_bytes < 64 * 1024) cfg->arena_bytes = 64 * 1024;
+  if (cfg->arena_bytes > 64 * 1024 * 1024) cfg->arena_bytes = 64 * 1024 * 1024;
+  if (cfg->control_slots < 1) cfg->control_slots = 1;
+  if (cfg->control_slots > 64) cfg->control_slots = 64;
   config_default_control(cfg);
   return 0;
 }

@@ -58,10 +58,12 @@ static void after_drain_exec(void *ud) {
 
 static uv_timer_t g_restart_timer;
 static int g_restart_timer_started = 0;
+static int g_restart_wanted = 0;
 
 static void on_restart_later(uv_timer_t *timer) {
   (void)timer;
   g_restart_timer_started = 0;
+  if (!g_restart_wanted) return; /* a signal took the drain over: it is a stop now */
   log_info("restart: no new commands, waiting for the running ones, then restart");
   proto_drain(g_proto, 0, after_drain_exec, NULL);
 }
@@ -71,6 +73,7 @@ static int request_restart(app_t *app) {
   (void)app;
   if (g_draining) return 0;
   g_draining = 1;
+  g_restart_wanted = 1;
   /* a short delay: an RPC call gets its answer out before anything happens */
   if (!g_restart_timer_started) {
     uv_timer_init(g_loop, &g_restart_timer);
@@ -83,6 +86,7 @@ static int request_restart(app_t *app) {
 static void on_sigint(uv_signal_t *handle, int signum) {
   (void)handle;
   g_draining = 1;
+  g_restart_wanted = 0;
   log_info("SIGINT: no new commands, draining up to %.2f s", g_app->cfg.sigint_timeout);
   proto_drain(g_proto, g_app->cfg.sigint_timeout, after_drain_exit, NULL);
 }
@@ -90,6 +94,7 @@ static void on_sigint(uv_signal_t *handle, int signum) {
 static void on_sigterm(uv_signal_t *handle, int signum) {
   (void)handle;
   g_draining = 1;
+  g_restart_wanted = 0;
   log_info("SIGTERM: no new commands, draining up to %.2f s", g_app->cfg.sigterm_timeout);
   proto_drain(g_proto, g_app->cfg.sigterm_timeout, after_drain_exit, NULL);
 }

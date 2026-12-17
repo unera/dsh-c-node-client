@@ -77,7 +77,6 @@ Test-only methods (`test.*`) are always compiled in and are enabled at runtime b
 `/api/status` carries a `mem` block — live blocks and bytes of the client's own
 allocations, their peak, allocation and free counters (`src/mem.c`).
 
-The remote protocol loop is next.
 
 ## Config
 
@@ -130,6 +129,12 @@ While draining the client does not ask for commands and does not send `state`
 `--listen <spec>`, `--config/-c <file>`, `--token <token>`, `--test-api`,
 `--version`, `--help`; parsing by the vendored `optparse.h` (public domain).
 
+## Other commands
+
+- `c-dshnc connect <pair-link|server-url> [--name <name>]` — pairing by code or
+  enrollment (waits for approval in the admin panel); writes `server`, `id`,
+  `name` into `config.yaml` and the token into `credentials.yaml`.
+
 ## Build
 
 ```sh
@@ -142,7 +147,10 @@ Dependencies: libuv, libyaml (`yaml.h`) and libcurl (8.11+ for `curl_ws_*`).
 ## Test
 
 ```sh
+npm install                      # only for the tests: the `ws` package
 ctest --test-dir build --output-on-failure
+# or directly:
+CDSHNC_BIN=build/c-dshnc node --test tests/
 ```
 
 Tests are Node scripts (`node --test`): they act as the remote server with

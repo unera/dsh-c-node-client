@@ -356,11 +356,19 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, arena_t *aren
     rpc_error(out, &id, "internal", err[0] ? err : "internal error");
     return 400;
   }
+  if (result.oom) {
+    rpc_error(out, &id, "too_large", "result does not fit the connection arena");
+    return 200;
+  }
   jb_puts(out, "{\"id\":");
   id_write(out, &id);
   jb_puts(out, ",\"result\":");
   jb_puts(out, result.data ? result.data : "null");
   jb_puts(out, "}");
+  if (out->oom) {
+    out->len = 0;
+    jb_puts(out, "{\"id\":null,\"error\":{\"code\":\"too_large\",\"message\":\"answer does not fit the connection arena\"}}");
+  }
   return 200;
 }
 

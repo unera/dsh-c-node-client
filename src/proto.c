@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -38,8 +39,8 @@ extern char **environ;
 #endif
 #endif
 #define GROW_AFTER_TICKS 5
-#define SCRATCH_BYTES (256 * 1024)
-#define RESPONSE_BYTES (128 * 1024)
+#define SCRATCH_BYTES (4 * 1024 * 1024)
+#define RESPONSE_BYTES (1024 * 1024)
 
 enum { SLOT_FREE = 0, SLOT_RUNNING, SLOT_REPORTING, SLOT_CLOSING };
 
@@ -71,6 +72,7 @@ typedef struct job {
   uv_timer_t timer;
   int proc_open, out_open, err_open, timer_open, timer_started;
   int proc_exited, out_closed, err_closed;
+  int closing_handles; /* uv_close still in flight for this job's handles */
   char rd_out[4096];
   char rd_err[4096];
 
@@ -94,6 +96,7 @@ typedef struct slot {
   char *cwd;
   int has_cwd;
   int timeout_s;
+  int timeout_ms;
   char sandbox_mode[8];
   time_t started;
   char *stdin_data;
@@ -187,7 +190,8 @@ struct proto {
   uint64_t last_seen;
   int ticks_without_commands;
 
-  arena_t scratch; /* bodies and parsed answers of the protocol itself */
+  arena_t scratch; /* parsed answers of the protocol itself */
+  arena_t req_arena; /* the announce body: must outlive ws frames and fetches */
   slot_t *slots;
   int slot_count;
 
@@ -371,7 +375,17 @@ static void announce_apis_json(jbuf_t *b) {
     "\"args\":{\"type\":\"object\",\"properties\":{"
     "\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},"
     "\"timeout\":{\"type\":\"number\"},\"stdin\":{\"type\":\"string\"}},"
-    "\"required\":[\"command\"],\"additionalProperties\":false}}]},");
+    "\"required\":[\"command\"],\"additionalProperties\":false}},"
+    "{\"method\":\"pipeFromDevice\",\"description\":\"run a command and stream its stdout to the host\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},"
+    "\"timeout\":{\"type\":\"number\"},\"timeoutMs\":{\"type\":\"number\"}},"
+    "\"required\":[\"command\",\"hostPath\"],\"additionalProperties\":false}},"
+    "{\"method\":\"pipeToDevice\",\"description\":\"run a command and stream the host data into its stdin\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},"
+    "\"timeout\":{\"type\":\"number\"},\"timeoutMs\":{\"type\":\"number\"}},"
+    "\"required\":[\"command\",\"hostPath\"],\"additionalProperties\":false}}]},");
   /* session */
   jb_puts(b, "{\"name\":\"session\",\"version\":\"");
   jb_puts(b, ver);
@@ -519,20 +533,36 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
   }
 
   const char *code = NULL;
+  const char *message = NULL;
   if (root) {
     const jval_t *c = json_obj_get(root, "code");
     if (c && c->type == J_STR) code = c->str;
+    const jval_t *m = json_obj_get(root, "message");
+    if (m && m->type == J_STR) message = m->str;
   }
   if (status == 409) {
-    log_warn("announce: 409 %s", code ? code : "");
+    log_warn("announce: 409 %s%s%s", code ? code : "(no code)", message ? ": " : "", message ? message : "");
     p->announced = 0;
     p->app->announced = 0;
     if (code && strcmp(code, "epoch-mismatch") == 0) {
       p->app->epoch_known = 0;
       p->app->epoch = 0;
+      schedule_retry(p, 0);
+      return;
     }
-    schedule_retry(p, 0);
+    /* client-epoch-stale is expected once after a downgrade: retry, but with a
+       backoff so a proxy that answers 409 to everything cannot hot-loop */
+    if (code && strcmp(code, "client-epoch-stale") == 0) {
+      schedule_retry(p, 50);
+      return;
+    }
+    p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
+    schedule_retry(p, p->backoff_ms);
     return;
+  }
+  if (status == 400) {
+    log_error("announce: refused by the server: %s%s%s", code ? code : "(no code)",
+              message ? ": " : "", message ? message : "");
   }
   if (status == 401) {
     log_error("announce: token rejected (401)");
@@ -541,7 +571,8 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
     schedule_retry(p, 30000);
     return;
   }
-  log_warn("announce: unexpected HTTP %ld %s", status, code ? code : "");
+  log_warn("announce: unexpected HTTP %ld %s%s%s", status, code ? code : "(no code)",
+           message ? ": " : "", message ? message : "");
   p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
   schedule_retry(p, p->backoff_ms);
 }
@@ -553,9 +584,9 @@ static void do_announce(proto_t *p) {
   p->app->client_epoch += 1;
   state_save(p);
 
-  arena_reset(&p->scratch);
+  arena_reset(&p->req_arena);
   jbuf_t b;
-  jb_init_arena(&b, &p->scratch, 4096);
+  jb_init_arena(&b, &p->req_arena, 4096);
   jb_puts(&b, "{\"epoch\":");
   if (p->app->epoch_known) jb_printf(&b, "%ld", p->app->epoch);
   else jb_puts(&b, "null");
@@ -673,8 +704,10 @@ static void ws_on_close(void *ud, int code, const char *reason) {
   if (p->stopped) return;
   log_info("ws: closed code=%d reason=%s", code, reason ? reason : "");
   if (code == 4001 && reason && strcmp(reason, "replaced") == 0) {
-    log_error("ws: replaced by another instance of this node — not reconnecting");
+    log_error("ws: replaced by another instance of this node — stopping");
     p->suppressed = 1;
+    p->draining = 1;
+    uv_stop(p->loop);
     return;
   }
   if (code == 4409 || code == 4001) {
@@ -798,6 +831,11 @@ static void slot_close_handles(slot_t *s) {
     s->err_open = 0;
     uv_close((uv_handle_t *)&s->err_pipe, on_slot_handle_closed);
   }
+  if (s->in_open) {
+    s->in_open = 0;
+    uv_close((uv_handle_t *)&s->in_pipe, on_slot_handle_closed);
+  }
+  if (s->pipe_stdin_open) s->pipe_stdin_open = 0;
   if (s->proc_open) {
     s->proc_open = 0;
     uv_close((uv_handle_t *)&s->proc, on_slot_handle_closed);
@@ -1190,6 +1228,36 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
   s->timer_started = 1;
 }
 
+/* The effective sandbox mode: what the server asked, narrowed by the node's own
+   `max` ceiling, and by `base` unless the human approved the command (or this
+   node never asks anybody). Mirrors sandboxFor() of the JS client. */
+static const char *mode_narrower(const char *a, const char *b) {
+  static const char *order[] = { "ro", "rw", "full" };
+  int ia = 1, ib = 1;
+  for (int i = 0; i < 3; i++) {
+    if (strcmp(a, order[i]) == 0) ia = i;
+    if (strcmp(b, order[i]) == 0) ib = i;
+  }
+  return ia <= ib ? a : b;
+}
+
+static int mode_valid(const char *m) {
+  return m && (strcmp(m, "ro") == 0 || strcmp(m, "rw") == 0 || strcmp(m, "full") == 0);
+}
+
+static const char *effective_sandbox_mode(proto_t *p, const jval_t *cmd) {
+  config_t *cfg = &p->app->cfg;
+  const jval_t *sb = json_obj_get(cmd, "sandbox");
+  const char *requested = json_str(json_obj_get(sb, "mode"), NULL);
+  if (!mode_valid(requested)) requested = mode_valid(cfg->max) ? cfg->max : "rw";
+  const char *cap = mode_valid(cfg->max) ? cfg->max : "rw";
+  const char *want = mode_narrower(requested, cap);
+  int approved = json_bool(json_obj_get(cmd, "approved"), 0);
+  if (approved || strcmp(cfg->approver, "none") == 0) return want;
+  const char *base = mode_valid(cfg->base) ? cfg->base : "rw";
+  return mode_narrower(want, base);
+}
+
 static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s,
                            const char *sandbox_mode) {
   proto_t *p = s->p;
@@ -1211,7 +1279,10 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   /* ro/rw run under bwrap (the same profile the JS client uses): the host is
      read-only, the network is cut off, rw adds the allowed roots and /tmp */
   int sandboxed = strcmp(s->sandbox_mode, "full") != 0;
-  int cap = 64;
+  char roots_pre[16][1024];
+  int rcount_pre = 0;
+  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_pre, 16, &rcount_pre, 0);
+  int cap = 16 + rcount_pre * 3 + 8;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
   if (!argv) {
     s->spawn_failed = 1;
@@ -1231,15 +1302,13 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     if (strcmp(s->sandbox_mode, "rw") == 0) {
       argv[ac++] = (char *)"--tmpfs";
       argv[ac++] = (char *)"/tmp";
-      char roots[16][1024];
-      int rcount = 0;
-      collect_roots(p, roots, 16, &rcount, 0);
+      int rcount = rcount_pre;
       if (rcount == 0 && p->app->cfg.workdir[0]) {
-        canonical_path(p->app->cfg.workdir, roots[0], sizeof(roots[0]));
+        canonical_path(p->app->cfg.workdir, roots_pre[0], sizeof(roots_pre[0]));
         rcount = 1;
       }
-      for (int i = 0; i < rcount && ac + 4 < cap; i++) {
-        char *r = arena_strdup(&s->arena, roots[i]);
+      for (int i = 0; i < rcount && ac + 3 < cap; i++) {
+        char *r = arena_strdup(&s->arena, roots_pre[i]);
         if (!r) continue;
         argv[ac++] = (char *)"--bind";
         argv[ac++] = r;
@@ -1514,6 +1583,10 @@ static void api_text_with_code(slot_t *s, const char *payload_json, const char *
   jb_puts(&b, ",\"results\":[{\"type\":\"text\",\"text\":");
   jb_json_str(&b, payload_json);
   jb_puts(&b, "}]}");
+  if (b.oom) {
+    api_fail(s, "internal", "arena exhausted");
+    return;
+  }
   slot_answer_arena(s, b.data);
 }
 
@@ -1566,16 +1639,56 @@ static int path_inside(const char *path, const char *root) {
   return path[rl] == '\0' || path[rl] == '/';
 }
 
-/* realpath for the existing prefix, the rest appended as is */
+/* Lexically normalise an absolute path: "." and ".." resolved against the
+   segments, no symlink lookup. A ".." that climbs past the root is refused. */
+static int path_normalize(const char *in, char *out, size_t sz) {
+  char seg[PATH_MAX];
+  const char *segs[512];
+  size_t lens[512];
+  int count = 0;
+  const char *p = in;
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    const char *start = p;
+    while (*p && *p != '/') p++;
+    size_t len = (size_t)(p - start);
+    if (len == 1 && start[0] == '.') continue;
+    if (len == 2 && start[0] == '.' && start[1] == '.') {
+      if (count == 0) return -1;
+      count--;
+      continue;
+    }
+    if (count >= 512 || len >= sizeof(seg)) return -1;
+    segs[count] = start;
+    lens[count] = len;
+    count++;
+  }
+  size_t w = 0;
+  if (w + 1 >= sz) return -1;
+  out[w++] = '/';
+  for (int i = 0; i < count; i++) {
+    if (w + lens[i] + 2 >= sz) return -1;
+    if (i) out[w++] = '/';
+    memcpy(out + w, segs[i], lens[i]);
+    w += lens[i];
+  }
+  out[w] = '\0';
+  return 0;
+}
+
+/* realpath for the existing prefix, the normalized tail appended */
 static int canonical_path(const char *input, char *out, size_t sz) {
   char absolute[PATH_MAX];
+  char joined[PATH_MAX];
   if (input[0] == '/') {
-    snprintf(absolute, sizeof(absolute), "%s", input);
+    snprintf(joined, sizeof(joined), "%s", input);
   } else {
     char cwd[PATH_MAX];
     if (!getcwd(cwd, sizeof(cwd))) return -1;
-    snprintf(absolute, sizeof(absolute), "%s/%s", cwd, input);
+    snprintf(joined, sizeof(joined), "%s/%s", cwd, input);
   }
+  if (path_normalize(joined, absolute, sizeof(absolute)) != 0) return -1;
   char resolved[PATH_MAX];
   if (realpath(absolute, resolved)) {
     snprintf(out, sz, "%s", resolved);
@@ -1715,7 +1828,8 @@ static int session_dir(proto_t *p, const char *session, int create, char *out, s
 static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
   const char *method = json_str(json_obj_get(cmd, "method"), "");
   const jval_t *args = json_obj_get(cmd, "args");
-  const char *session = json_str(json_obj_get(cmd, "session"), NULL);
+  const char *session = json_str(json_obj_get(args, "session"), NULL);
+  if (!session || !*session) session = json_str(json_obj_get(cmd, "session"), NULL);
   if (strcmp(method, "id") == 0) {
     jbuf_t t;
     jb_init_arena(&t, &s->arena, 256);
@@ -1740,7 +1854,6 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
     api_text(s, t);
     return;
   }
-  if (!session || !*session) session = json_str(json_obj_get(args, "session"), NULL);
   if (strcmp(method, "cwd") == 0) {
     if (!session || !*session) {
       api_fail(s, "bad_session", "no session id in the command");
@@ -1905,6 +2018,7 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
   }
   struct stat st;
   int exists = stat(target, &st) == 0;
+  int stat_errno = exists ? 0 : errno;
 
   if (strcmp(method, "read") == 0) {
     if (!exists) {
@@ -1971,13 +2085,16 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     if (!cd || json_bool(cd, 1) != 0) file_mkdirs(target);
     mode_t mode = 0600;
     if (exists) mode = st.st_mode & 0777;
-    char tmp[PATH_MAX + 64];
-    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld.tmp", target, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
+    char tmp[PATH_MAX + 96];
+    static unsigned long tmp_seq = 0;
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)getpid(), ++tmp_seq, s->seq);
+    int wfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, mode ? mode : 0600);
+    FILE *f = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
     if (!f) {
       api_fail(s, "internal", strerror(errno));
       return;
     }
+    fchmod(wfd, mode);
     size_t clen = strlen(content);
     if (fwrite(content, 1, clen, f) != clen) {
       fclose(f);
@@ -1985,8 +2102,11 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "internal", "write failed");
       return;
     }
-    fclose(f);
-    chmod(tmp, mode);
+    if (fclose(f) != 0) {
+      unlink(tmp);
+      api_fail(s, "internal", "close failed");
+      return;
+    }
     if (rename(tmp, target) != 0) {
       unlink(tmp);
       api_fail(s, "internal", strerror(errno));
@@ -2030,14 +2150,22 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    size_t cap = (size_t)st.st_size + 1;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz < 0) {
+      fclose(f);
+      api_fail(s, "internal", "cannot size the file");
+      return;
+    }
+    size_t cap = (size_t)fsz + 1;
     char *data = arena_alloc(&s->arena, cap);
     if (!data) {
       fclose(f);
       api_fail(s, "internal", "arena exhausted");
       return;
     }
-    size_t len = fread(data, 1, cap - 1, f);
+    size_t len = fread(data, 1, (size_t)fsz, f);
     fclose(f);
     data[len] = '\0';
     int occurrences = 0;
@@ -2075,16 +2203,27 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     memcpy(out + w, data + pos, len - pos);
     w += len - pos;
     out[w] = '\0';
-    char tmp[PATH_MAX + 64];
-    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld.tmp", target, (long)getpid());
-    FILE *wf = fopen(tmp, "wb");
+    char tmp[PATH_MAX + 96];
+    static unsigned long edit_seq = 0;
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)getpid(), ++edit_seq, s->seq);
+    int efd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, st.st_mode & 0777);
+    FILE *wf = efd >= 0 ? fdopen(efd, "wb") : NULL;
     if (!wf) {
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    fwrite(out, 1, w, wf);
-    fclose(wf);
-    chmod(tmp, st.st_mode & 0777);
+    fchmod(efd, st.st_mode & 0777);
+    if (fwrite(out, 1, w, wf) != w) {
+      fclose(wf);
+      unlink(tmp);
+      api_fail(s, "internal", "write failed");
+      return;
+    }
+    if (fclose(wf) != 0) {
+      unlink(tmp);
+      api_fail(s, "internal", "close failed");
+      return;
+    }
     if (rename(tmp, target) != 0) {
       unlink(tmp);
       api_fail(s, "internal", strerror(errno));
@@ -2148,6 +2287,10 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
   }
 
   if (strcmp(method, "stat") == 0) {
+    if (!exists && (stat_errno == EACCES || stat_errno == EPERM)) {
+      api_fail(s, "path_denied", "no access to the file");
+      return;
+    }
     jbuf_t t;
     jb_init_arena(&t, &s->arena, 512);
     jb_puts(&t, "{\"path\":");
@@ -2181,7 +2324,10 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
         return;
       }
       file_mkdirs(dir);
-      mkdir(dir, 0755);
+      if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+        api_fail(s, "internal", strerror(errno));
+        return;
+      }
       const char *mode = json_str(json_obj_get(args, "mode"), NULL);
       if (mode && *mode) chmod(dir, (mode_t)strtol(mode, NULL, 8) & 0777);
       jbuf_t t;
@@ -2248,7 +2394,7 @@ static void transfer_fail_from_body(slot_t *s, long status, const char *body, si
     message[0] = '\0';
     if (body && len) {
       arena_t a;
-      if (arena_init(&a, 8192)) {
+      if (arena_init_plain(&a, 8192)) {
         char *text = arena_alloc(&a, len + 1);
         if (text) {
           memcpy(text, body, len);
@@ -2323,11 +2469,14 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
   if (strcmp(method, "copyToDevice") == 0) {
     snprintf(s->transfer_part, sizeof(s->transfer_part), "%s.inprogress", target);
     file_mkdirs(s->transfer_part);
-    FILE *f = fopen(s->transfer_part, "wb");
+    int pfd = open(s->transfer_part, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    FILE *f = pfd >= 0 ? fdopen(pfd, "wb") : NULL;
     if (!f) {
+      if (pfd >= 0) close(pfd);
       api_fail(s, "internal", strerror(errno));
       return;
     }
+    fchmod(pfd, 0600);
     s->is_transfer = 2;
     s->transfer_file = f;
     char q[128];
@@ -2424,8 +2573,8 @@ static void on_pipe_transfer_done(curlu_req_t *req, long status, const char *bod
 
 static void pipe_stderr_append(slot_t *s, const char *data, size_t n) {
   if (n >= sizeof(s->pipe_stderr)) {
-    data += n - sizeof(s->pipe_stderr);
-    n = sizeof(s->pipe_stderr);
+    data += n - (sizeof(s->pipe_stderr) - 1);
+    n = sizeof(s->pipe_stderr) - 1;
     s->pipe_stderr_len = 0;
   }
   if (s->pipe_stderr_len + n > sizeof(s->pipe_stderr)) {
@@ -2772,8 +2921,8 @@ static void pipe_spawn(slot_t *s, int dir) {
   s->open_handles++;
   uv_read_start((uv_stream_t *)&s->err_pipe, on_pipe_alloc, on_pipe_data);
   if (dir == 1) uv_read_start((uv_stream_t *)&s->out_pipe, on_pipe_alloc, on_pipe_data);
-  if (s->timeout_s > 0) {
-    uv_timer_start(&s->timer, on_pipe_timeout, (uint64_t)s->timeout_s * 1000, 0);
+  if (s->timeout_ms > 0) {
+    uv_timer_start(&s->timer, on_pipe_timeout, (uint64_t)s->timeout_ms, 0);
     s->timer_started = 1;
   }
 }
@@ -2809,13 +2958,11 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
       }
     }
   }
-  s->timeout_s = 0;
+  s->timeout_ms = 0;
   const jval_t *tms = json_obj_get(args, "timeoutMs");
   const jval_t *ts = json_obj_get(args, "timeout");
-  double sec = 0;
-  if (tms && tms->type == J_NUM && tms->num > 0) sec = tms->num / 1000.0;
-  else if (ts && ts->type == J_NUM && ts->num > 0) sec = ts->num;
-  if (sec > 0) s->timeout_s = (int)(sec + 0.5);
+  if (tms && tms->type == J_NUM && tms->num > 0) s->timeout_ms = (int)(tms->num + 0.5);
+  else if (ts && ts->type == J_NUM && ts->num > 0) s->timeout_ms = (int)(ts->num * 1000.0 + 0.5);
   if (!s->command) {
     api_fail(s, "internal", "out of memory");
     return;
@@ -2832,7 +2979,7 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
     /* pipeFromDevice: the child's stdout streams into the request body */
     snprintf(q, sizeof(q), "/v1/upload-file?seq=%ld", s->seq);
     url_join(url, sizeof(url), p->app->cfg.server, q);
-    log_info("command seq=%ld: pipeFromDevice (timeout=%ds)", s->seq, s->timeout_s);
+    log_info("command seq=%ld: pipeFromDevice (timeout=%d ms)", s->seq, s->timeout_ms);
     s->pipe_req = curlu_upload_stream(p->net, url, p->app->cfg.token, pipe_prod_read, s,
                                       on_pipe_transfer_done, s);
     if (!s->pipe_req) {
@@ -2845,7 +2992,7 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
   /* pipeToDevice: the response body streams into the child's stdin */
   snprintf(q, sizeof(q), "/v1/download-file?seq=%ld", s->seq);
   url_join(url, sizeof(url), p->app->cfg.server, q);
-  log_info("command seq=%ld: pipeToDevice (timeout=%ds)", s->seq, s->timeout_s);
+  log_info("command seq=%ld: pipeToDevice (timeout=%d ms)", s->seq, s->timeout_ms);
   s->pipe_req = curlu_download_stream(p->net, url, p->app->cfg.token, pipe_sink_write, s,
                                       on_pipe_transfer_done, s);
   if (!s->pipe_req) {
@@ -2911,27 +3058,37 @@ static void job_ring_append(job_t *j, char tag, const char *data, size_t n) {
   j->total += n;
 }
 
+static void on_job_handle_closed(uv_handle_t *h) {
+  job_t *j = h->data;
+  if (j->closing_handles > 0) j->closing_handles--;
+}
+
 static void job_close_handles(job_t *j) {
   if (j->timer_open) {
     j->timer_open = 0;
     uv_timer_stop(&j->timer);
-    uv_close((uv_handle_t *)&j->timer, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->timer, on_job_handle_closed);
   }
   if (j->out_open) {
     j->out_open = 0;
-    uv_close((uv_handle_t *)&j->out_pipe, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->out_pipe, on_job_handle_closed);
   }
   if (j->err_open) {
     j->err_open = 0;
-    uv_close((uv_handle_t *)&j->err_pipe, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->err_pipe, on_job_handle_closed);
   }
   if (j->proc_open) {
     j->proc_open = 0;
-    uv_close((uv_handle_t *)&j->proc, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->proc, on_job_handle_closed);
   }
 }
 
 static void job_kill(job_t *j, int sig);
+static void on_job_handle_closed(uv_handle_t *h);
 
 static void on_job_timer(uv_timer_t *timer) {
   job_t *j = timer->data;
@@ -2963,10 +3120,10 @@ static void on_job_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
     uv_read_stop(stream);
     if (stream == (uv_stream_t *)&j->out_pipe) {
       j->out_closed = 1;
-      if (j->out_open) { j->out_open = 0; uv_close((uv_handle_t *)&j->out_pipe, NULL); }
+      if (j->out_open) { j->out_open = 0; j->closing_handles++; uv_close((uv_handle_t *)&j->out_pipe, on_job_handle_closed); }
     } else {
       j->err_closed = 1;
-      if (j->err_open) { j->err_open = 0; uv_close((uv_handle_t *)&j->err_pipe, NULL); }
+      if (j->err_open) { j->err_open = 0; j->closing_handles++; uv_close((uv_handle_t *)&j->err_pipe, on_job_handle_closed); }
     }
   }
 }
@@ -2982,11 +3139,13 @@ static void on_job_exit(uv_process_t *proc, long exit_status, int term_signal) {
   if (j->timer_open) {
     uv_timer_stop(&j->timer);
     j->timer_open = 0;
-    uv_close((uv_handle_t *)&j->timer, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->timer, on_job_handle_closed);
   }
   if (j->proc_open) {
     j->proc_open = 0;
-    uv_close((uv_handle_t *)&j->proc, NULL);
+    j->closing_handles++;
+    uv_close((uv_handle_t *)&j->proc, on_job_handle_closed);
   }
 }
 
@@ -3020,6 +3179,7 @@ static job_t *job_slot_free(proto_t *p) {
   job_t *oldest = NULL;
   for (int i = 0; i < MAX_JOBS; i++) {
     job_t *j = &p->jobs[i];
+    if (j->closing_handles > 0) continue;
     if (!j->used) return j;
     if (j->status != JOB_RUNNING && j->status != JOB_STOPPING) {
       if (!oldest || j->ended_ms < oldest->ended_ms) oldest = j;
@@ -3046,7 +3206,6 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "too_many_jobs", "no free job slot");
       return;
     }
-    if (j->used && j->out_open) job_close_handles(j);
     memset(j, 0, sizeof(*j));
     j->p = p;
     j->used = 1;
@@ -3057,9 +3216,7 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
              (unsigned)(wall_ms() & 0xffff), (unsigned long long)wall_ms());
     j->ring = p->job_rings + (size_t)(j - p->jobs) * 2 * JOB_RING;
 
-    const jval_t *sb = json_obj_get(cmd, "sandbox");
-    const char *mode = json_str(json_obj_get(sb, "mode"), "full");
-    if (!mode || !*mode) mode = "full";
+    const char *mode = effective_sandbox_mode(p, cmd);
     snprintf(j->sandbox_mode, sizeof(j->sandbox_mode), "%s", mode);
 
     const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
@@ -3074,7 +3231,10 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
 
     /* the job starts the same way as exec: /bin/sh -c, under bwrap when asked */
     int sandboxed = strcmp(mode, "full") != 0;
-    int cap = 48;
+    char roots_j[16][1024];
+    int rj = 0;
+    if (sandboxed && strcmp(mode, "rw") == 0) collect_roots(p, roots_j, 16, &rj, 0);
+    int cap = 16 + rj * 3 + 8;
     char **argv = calloc((size_t)cap, sizeof(char *));
     char *argv_owned[8];
     int ac = 0;
@@ -3092,13 +3252,10 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       if (strcmp(mode, "rw") == 0) {
         argv[ac++] = (char *)"--tmpfs";
         argv[ac++] = (char *)"/tmp";
-        char roots[16][1024];
-        int rc2 = 0;
-        collect_roots(p, roots, 16, &rc2, 0);
-        for (int i = 0; i < rc2 && ac + 4 < cap; i++) {
+        for (int i = 0; i < rj && ac + 3 < cap; i++) {
           argv[ac++] = (char *)"--bind";
-          argv[ac++] = roots[i];
-          argv[ac++] = roots[i];
+          argv[ac++] = roots_j[i];
+          argv[ac++] = roots_j[i];
         }
       }
       if (cwd && *cwd) {
@@ -3185,8 +3342,10 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
     if (from < base_off) from = base_off;
 
     jbuf_t out_text, err_text;
-    jb_init_arena(&out_text, &s->arena, 256);
-    jb_init_arena(&err_text, &s->arena, 256);
+    size_t ring_cap = j->ring_payload + 64;
+    if (ring_cap > (size_t)JOB_RING * 2 + 64) ring_cap = (size_t)JOB_RING * 2 + 64;
+    jb_init_arena(&out_text, &s->arena, ring_cap);
+    jb_init_arena(&err_text, &s->arena, ring_cap);
     unsigned long long pos = base_off;
     size_t i = 0;
     while (i + 5 <= j->ring_len) {
@@ -3332,6 +3491,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->transfer_size = 0;
   s->transfer_mode[0] = '\0';
   s->is_pipe = 0;
+  s->timeout_ms = 0;
   s->pipe_ring = NULL;
   s->pipe_ring_cap = 0;
   s->pipe_ring_len = 0;
@@ -3446,13 +3606,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     slot_answer_static(s, "{\"ok\":false,\"code\":\"bad_args\",\"message\":\"command is required\"}");
     return;
   }
-  const jval_t *sb = json_obj_get(cmd, "sandbox");
-  const char *mode = json_str(json_obj_get(sb, "mode"), "full");
-  if (!mode || !*mode) mode = "full";
-  if (strcmp(mode, "full") != 0 && strcmp(mode, "rw") != 0 && strcmp(mode, "ro") != 0) {
-    api_fail(s, "bad_args", "unknown sandbox mode");
-    return;
-  }
+  const char *mode = effective_sandbox_mode(p, cmd);
   const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
   char session_cwd[PATH_MAX];
   if (!cwd) {
@@ -3502,6 +3656,7 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
   (void)req;
   p->fetching = 0;
   if (p->stopped) return;
+  if (!p->announced) return; /* a generation reset happened while the fetch was in flight */
   if (error) {
     log_warn("commands: %s", error);
     p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
@@ -3560,6 +3715,13 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
 
   const jval_t *commands = json_obj_get(root, "commands");
   int started = 0;
+  if (p->draining) {
+    /* we are shutting down: commands that came in the same answer are not started,
+       they will close on the server side by their own timeout */
+    log_info("commands: %zu command(s) arrived while draining — not started",
+             commands && commands->type == J_ARR ? commands->count : 0);
+    commands = NULL;
+  }
   if (commands && commands->type == J_ARR) {
     for (size_t i = 0; i < commands->count; i++) {
       const jval_t *cmd = commands->items[i];
@@ -3729,13 +3891,16 @@ static void state_save(proto_t *p) {
     log_warn("state: cannot write %s", tmp);
     return;
   }
-  if (p->app->epoch_known) {
-    fprintf(f, "{\"server\":\"%s\",\"clientEpoch\":%ld,\"epoch\":%ld,\"nodeId\":%ld}\n",
-            p->app->cfg.server, p->app->client_epoch, p->app->epoch, p->app->node_id);
-  } else {
-    fprintf(f, "{\"server\":\"%s\",\"clientEpoch\":%ld,\"epoch\":null,\"nodeId\":%ld}\n",
-            p->app->cfg.server, p->app->client_epoch, p->app->node_id);
-  }
+  jbuf_t line;
+  jb_init(&line);
+  jb_puts(&line, "{\"server\":");
+  jb_json_str(&line, p->app->cfg.server);
+  jb_printf(&line, ",\"clientEpoch\":%ld,", p->app->client_epoch);
+  if (p->app->epoch_known) jb_printf(&line, "\"epoch\":%ld,", p->app->epoch);
+  else jb_puts(&line, "\"epoch\":null,");
+  jb_printf(&line, "\"nodeId\":%ld}\n", p->app->node_id);
+  if (line.data) fwrite(line.data, 1, line.len, f);
+  jb_free(&line);
   fclose(f);
   rename(tmp, path);
 }
@@ -3801,8 +3966,10 @@ static void async_reply_ok(async_rpc_t *ctx, const char *result_json, size_t res
   jbuf_t b;
   jb_init_arena(&b, ctx->arena, 1024 + result_len);
   if (b.oom) {
-    http_reply(ctx->conn, 500, "application/json; charset=utf-8",
-               "{\"code\":\"internal\",\"message\":\"out of memory\"}", 46);
+    {
+      static const char m[] = "{\"code\":\"internal\",\"message\":\"out of memory\"}";
+      http_reply(ctx->conn, 500, "application/json; charset=utf-8", m, strlen(m));
+    }
     return;
   }
   jb_puts(&b, "{\"id\":");
@@ -3899,8 +4066,10 @@ static int async_rpc_start(proto_t *p, const char *method, const char *path,
   url_join(url, sizeof(url), p->app->cfg.server, path);
   if (!curlu_http(p->net, method, url, p->app->cfg.token,
                   body ? "application/json" : NULL, body, body_len, on_async_rpc_done, ctx)) {
-    http_reply(conn, 503, "application/json; charset=utf-8",
-               "{\"code\":\"busy\",\"message\":\"no free request slot\"}", 41);
+    {
+      static const char m[] = "{\"code\":\"busy\",\"message\":\"no free request slot\"}";
+      http_reply(conn, 503, "application/json; charset=utf-8", m, strlen(m));
+    }
   }
   return 1; /* deferred */
 }
@@ -3925,8 +4094,10 @@ static int rpc_event_send(app_t *app, const jval_t *params, arena_t *arena, jbuf
   jb_init_arena(&body, arena, 1024);
   json_write_value(&body, params);
   if (body.oom) {
-    http_reply(conn, 413, "application/json; charset=utf-8",
-               "{\"code\":\"too_large\",\"message\":\"event does not fit\"}", 43);
+    {
+      static const char m[] = "{\"code\":\"too_large\",\"message\":\"event does not fit\"}";
+      http_reply(conn, 413, "application/json; charset=utf-8", m, strlen(m));
+    }
     return 1;
   }
   return async_rpc_start(p, "POST", "/v1/events", body.data, body.len, arena, conn, id);
@@ -3963,8 +4134,10 @@ static int rpc_naming_set(app_t *app, const jval_t *params, arena_t *arena, jbuf
   jb_init_arena(&body, arena, 1024);
   json_write_value(&body, params);
   if (body.oom) {
-    http_reply(conn, 413, "application/json; charset=utf-8",
-               "{\"code\":\"too_large\",\"message\":\"body does not fit\"}", 42);
+    {
+      static const char m[] = "{\"code\":\"too_large\",\"message\":\"body does not fit\"}";
+      http_reply(conn, 413, "application/json; charset=utf-8", m, strlen(m));
+    }
     return 1;
   }
   return async_rpc_start(p, "PUT", "/v1/naming", body.data, body.len, arena, conn, id);
@@ -3993,6 +4166,12 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   app->commands_slots = slots;
   if (!arena_init(&p->scratch, SCRATCH_BYTES)) {
     snprintf(err, errsz, "cannot allocate the scratch arena");
+    free(p);
+    return -1;
+  }
+  if (!arena_init(&p->req_arena, 64 * 1024)) {
+    snprintf(err, errsz, "cannot allocate the request arena");
+    arena_destroy(&p->scratch);
     free(p);
     return -1;
   }
@@ -4065,6 +4244,7 @@ void proto_final_free(proto_t *p) {
     free(p->slots);
   }
   arena_destroy(&p->scratch);
+  arena_destroy(&p->req_arena);
   if (!p->job_rings_backed) free(p->job_rings);
   free(p);
 }

@@ -6,7 +6,7 @@ import assert from 'node:assert'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -91,6 +91,10 @@ class FakeNode {
       const text = JSON.stringify(obj)
       res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
       res.end(text)
+    }
+    // every node route needs the bearer token — a fake that skips this hides a client bug
+    if (url.pathname.startsWith('/dsh-nodes/v1/') && entry.headers.authorization !== `Bearer ${this.token}`) {
+      return json(401, { code: 'unauthorized', message: 'no node token' })
     }
     if (req.method === 'PUT' && url.pathname === '/dsh-nodes/v1/announce') {
       if (this.announceEpochMismatch) {
@@ -194,10 +198,11 @@ class FakeNode {
 function makeHome (t, fake, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cdshnc-proto-'))
   const sock = join(dir, 'ctl.sock')
+  const merged = { max: 'full', base: 'full', ...extra }
   const lines = [
     `server: ${fake.base}`,
     `control: unix:${sock}`,
-    ...Object.entries(extra).map(([k, v]) => `${k}: ${v}`),
+    ...Object.entries(merged).map(([k, v]) => `${k}: ${v}`),
   ]
   writeFileSync(join(dir, 'config.yaml'), lines.join('\n') + '\n')
   writeFileSync(join(dir, 'credentials.yaml'), `servers:\n  - url: ${fake.base}\n    token: ${fake.token}\n`)
@@ -1505,4 +1510,130 @@ test('control API: events and naming go to the server and come back', async (t) 
   // the client is alive and still serves the control API
   const st = await status(home.sock)
   assert.strictEqual(st.wsConnected, true)
+})
+
+
+test('a ".." in a path cannot escape the roots', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-esc-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const root = join(dir, 'wd')
+  mkdirSync(root)
+  const home = makeHome(t, fake, { workdir: root, roots: `[${root}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const fid = fake.apiId('files')
+
+  const escape = join(root, 'newdir', '..', '..', 'escaped.txt')
+  const p = fake.waitResult(901)
+  fake.queue.push({ seq: 901, api: fid, method: 'write', args: { path: escape, content: 'x' }, timeout: 10, sandbox: { mode: 'full' } })
+  fake.maxCommandno = 901
+  fake.pushState()
+  const res = await p
+  assert.strictEqual(res.ok, false)
+  assert.strictEqual(res.code, 'path_denied')
+  assert.strictEqual(existsSync(join(dir, 'escaped.txt')), false)
+})
+
+test('the node cap narrows the sandbox mode even when the server asks for full', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-cap-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]`, max: 'ro', base: 'ro' })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const p = fake.waitResult(902)
+  fake.queue.push({
+    seq: 902, api: 1, method: 'exec',
+    args: { command: `(touch ${dir}/x 2>/dev/null && echo wrote || echo denied)` },
+    timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 902
+  fake.pushState()
+  const res = await p
+  assert.strictEqual(res.results[0].text, 'denied\n')
+  const report = JSON.parse(res.results.at(-1).text)
+  assert.strictEqual(report.sandbox.mode, 'ro')
+  assert.strictEqual(report.sandbox.enforcement, 'bwrap')
+})
+
+test('job output larger than the 256-byte init buffer comes whole', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const jid = fake.apiId('job')
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: jid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+  const st = JSON.parse((await call(903, 'start', { command: 'head -c 1600 /dev/zero | tr "\\0" z' })).results[0].text)
+  await sleep(300)
+  const o = JSON.parse((await call(904, 'output', { id: st.id })).results[0].text)
+  assert.strictEqual(o.stdout.length, 1600)
+})
+
+test('files.read of 300 KiB succeeds (fits the arena)', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-r300-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const fid = fake.apiId('files')
+  const file = join(dir, 'big.txt')
+  writeFileSync(file, 'a'.repeat(300 * 1024))
+  const p = fake.waitResult(905)
+  fake.queue.push({ seq: 905, api: fid, method: 'read', args: { path: file, limit: 307200 }, timeout: 10, sandbox: { mode: 'full' } })
+  fake.maxCommandno = 905
+  fake.pushState()
+  const res = await p
+  assert.strictEqual(res.ok, true)
+  assert.strictEqual(JSON.parse(res.results[0].text).text.length, 300 * 1024)
+})
+
+test('4001 replaced stops the process', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { child, ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
+  fake.ws.close(4001, 'replaced')
+  const code = await exited
+  assert.strictEqual(code, 0)
+})
+
+test('pipe timeoutMs is honoured in milliseconds', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const sid = fake.apiId('shell')
+  const p = fake.waitResult(906)
+  fake.queue.push({
+    seq: 906, api: sid, method: 'pipeFromDevice',
+    args: { command: 'sleep 5', hostPath: '/host/x', timeoutMs: 300 }, timeout: 30,
+  })
+  fake.maxCommandno = 906
+  fake.pushState()
+  const started = Date.now()
+  const res = await p
+  assert.strictEqual(res.ok, false)
+  assert.strictEqual(res.code, 'timeout')
+  assert.ok(Date.now() - started < 2500, 'timeoutMs 300 must fire quickly')
 })

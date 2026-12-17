@@ -68,15 +68,15 @@ int backing_init(const char *path, size_t total, char *err, size_t errsz) {
 #ifdef __linux__
   /* reserve the blocks now if the filesystem can: then a full disk is an
      error here and not a SIGBUS later. Not every fs supports it (ubifs). */
-  if (posix_fallocate(fd, 0, (off_t)total) != 0) {
-    int e = errno;
-    if (e == ENOSPC) {
-      snprintf(err, errsz, "no space for %zu bytes in %s", total, path);
-      close(fd);
-      unlink(path);
-      return -1;
-    }
+  int fa = posix_fallocate(fd, 0, (off_t)total);
+  if (fa == ENOSPC) {
+    snprintf(err, errsz, "no space for %zu bytes in %s", total, path);
+    close(fd);
+    unlink(path);
+    return -1;
   }
+  /* EOPNOTSUPP / EINVAL: the fs has no preallocation — sparse file, a full disk
+     will surface as SIGBUS on a page fault */
 #endif
   void *base = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (base == MAP_FAILED) {

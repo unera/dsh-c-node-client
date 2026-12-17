@@ -438,7 +438,9 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
     unlink(path);
     uv_pipe_init(loop, &srv->pipe, 0);
     snprintf(srv->pipe_path, sizeof(srv->pipe_path), "%s", path);
+    mode_t old_umask = umask(0177);
     int r = uv_pipe_bind(&srv->pipe, path);
+    umask(old_umask);
     if (r < 0) {
       snprintf(err, errsz, "bind %s: %s", path, uv_strerror(r));
       free(srv);
@@ -518,6 +520,19 @@ void http_reply(http_conn_t *conn, int code, const char *content_type, const cha
 void http_server_close(http_server_t *srv) {
   if (!srv || srv->closed) return;
   srv->closed = 1;
+  /* accepted connections keep the loop alive: close them too, otherwise a
+     client that holds an idle socket would block the shutdown forever */
+  srv->waiting = NULL;
+  srv->waiting_tail = NULL;
+  for (int i = 0; i < srv->conn_count; i++) {
+    conn_t *c = &srv->conns[i];
+    if (c->state == CONN_FREE || c->state == CONN_CLOSING) continue;
+    c->state = CONN_CLOSING;
+    if (c->stream) {
+      uv_read_stop(c->stream);
+      uv_close((uv_handle_t *)c->stream, on_conn_close);
+    }
+  }
   uv_stream_t *stream = srv->is_pipe ? (uv_stream_t *)&srv->pipe : (uv_stream_t *)&srv->tcp;
   uv_close((uv_handle_t *)stream, NULL);
   if (srv->is_pipe && srv->pipe_path[0]) {
