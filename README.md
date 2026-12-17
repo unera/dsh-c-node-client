@@ -25,6 +25,10 @@ loopback TCP where unix sockets are not available) serving
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
+Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
+`--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer
+`unknown_method` and are hidden from `rpc.list`.
+
 The remote protocol loop is next.
 
 ## Build

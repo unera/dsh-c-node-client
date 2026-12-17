@@ -15,6 +15,10 @@
 
 #define MAX_METHODS 64
 
+static int is_test_method(const char *name) {
+  return strncmp(name, "test.", 5) == 0;
+}
+
 typedef struct rpc_entry {
   const char *name;
   const char *description;
@@ -77,13 +81,15 @@ static int m_ping(app_t *app, const jval_t *params, jbuf_t *out, char *err, size
 }
 
 static int m_rpc_list(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
-  (void)app;
   (void)params;
   (void)err;
   (void)errsz;
   jb_puts(out, "[");
+  int first = 1;
   for (int i = 0; i < method_count; i++) {
-    if (i) jb_puts(out, ",");
+    if (is_test_method(methods[i].name) && !app->test_api) continue;
+    if (!first) jb_puts(out, ",");
+    first = 0;
     jb_puts(out, "{\"name\":");
     jb_json_str(out, methods[i].name);
     jb_puts(out, ",\"description\":");
@@ -100,9 +106,66 @@ void rpc_register_builtins(void) {
   rpc_register("rpc.list", "list the registered methods", m_rpc_list);
 }
 
+/* ── test-only methods ───────────────────────────────────────────────── */
+
+static int m_test_echo(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)app;
+  (void)err;
+  (void)errsz;
+  if (!params || params->type != J_OBJ) {
+    jb_puts(out, "{}");
+    return 0;
+  }
+  jb_puts(out, "{\"echo\":");
+  const jval_t *v = json_obj_get(params, "value");
+  if (!v) {
+    jb_puts(out, "null");
+  } else if (v->type == J_NUM) {
+    jb_printf(out, "\"%g\"", v->num);
+  } else if (v->type == J_STR) {
+    jb_json_str(out, v->str);
+  } else if (v->type == J_BOOL) {
+    jb_puts(out, v->boolean ? "true" : "false");
+  } else {
+    jb_puts(out, "null");
+  }
+  jb_puts(out, "}");
+  return 0;
+}
+
+static int m_test_set_state(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)err;
+  (void)errsz;
+  if (params && params->type == J_OBJ) {
+    const jval_t *epoch = json_obj_get(params, "epoch");
+    if (epoch && epoch->type == J_NULL) {
+      app->epoch_known = 0;
+    } else if (epoch && epoch->type == J_NUM) {
+      app->epoch_known = 1;
+      app->epoch = (long)epoch->num;
+    }
+    const jval_t *client_epoch = json_obj_get(params, "clientEpoch");
+    if (client_epoch && client_epoch->type == J_NUM) app->client_epoch = (long)client_epoch->num;
+    const jval_t *max = json_obj_get(params, "maxCommandNo");
+    if (max && max->type == J_NUM) app->max_commandno = (long)max->num;
+    const jval_t *ws = json_obj_get(params, "wsConnected");
+    if (ws && ws->type == J_BOOL) app->ws_connected = ws->boolean;
+  }
+  write_status(app, out);
+  return 0;
+}
+
+void rpc_register_test_methods(void) {
+  rpc_register("test.echo", "echo a value back (test API)", m_test_echo);
+  rpc_register("test.setstate", "set protocol state for a test (test API)", m_test_set_state);
+}
+
+
+
 /* ── the route ───────────────────────────────────────────────────────── */
 
-static const rpc_entry_t *find_method(const char *name) {
+static const rpc_entry_t *find_method(const char *name, int allow_test) {
+  if (is_test_method(name) && !allow_test) return NULL;
   for (int i = 0; i < method_count; i++) {
     if (strcmp(methods[i].name, name) == 0) return &methods[i];
   }
@@ -184,7 +247,7 @@ static int rpc_call(app_t *app, const char *body, size_t body_len, jbuf_t *out) 
     rpc_error(out, &id, "bad_request", "the method is required");
     return 400;
   }
-  const rpc_entry_t *entry = find_method(name);
+  const rpc_entry_t *entry = find_method(name, app->test_api);
   if (!entry) {
     json_free(req);
     rpc_error(out, &id, "unknown_method", "no such method");

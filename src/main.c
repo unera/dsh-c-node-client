@@ -22,6 +22,7 @@ static void usage(FILE *out) {
           "  c-dshnc --listen unix:/path/to/control.sock\n"
           "  c-dshnc --listen tcp:127.0.0.1:0\n"
           "  c-dshnc --version\n"
+          "  c-dshnc --test-api   also enable the test.* methods (or CDSHNC_TEST_API=1)\n"
           "\n"
           "The local control API speaks HTTP on the address given by --listen:\n"
           "  GET  /api/status   the process and protocol state\n"
@@ -31,6 +32,9 @@ static void usage(FILE *out) {
 
 int main(int argc, char **argv) {
   char listen_spec[512] = "";
+  int test_api = 0;
+  const char *env_test = getenv("CDSHNC_TEST_API");
+  if (env_test && (strcmp(env_test, "1") == 0 || strcmp(env_test, "true") == 0)) test_api = 1;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
@@ -43,6 +47,10 @@ int main(int argc, char **argv) {
     }
     if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
       snprintf(listen_spec, sizeof(listen_spec), "%s", argv[++i]);
+      continue;
+    }
+    if (strcmp(argv[i], "--test-api") == 0) {
+      test_api = 1;
       continue;
     }
     fprintf(stderr, "c-dshnc: unknown argument %s\n", argv[i]);
@@ -69,8 +77,10 @@ int main(int argc, char **argv) {
   snprintf(app.listen_spec, sizeof(app.listen_spec), "%s", listen_spec);
   app.client_epoch = 0;
   app.max_commandno = 0;
+  app.test_api = test_api;
 
   rpc_register_builtins();
+  rpc_register_test_methods();
 
   uv_loop_t loop;
   if (uv_loop_init(&loop) != 0) {

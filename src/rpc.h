@@ -18,6 +18,8 @@ typedef int (*rpc_fn_t)(app_t *app, const jval_t *params, jbuf_t *out, char *err
 void rpc_register(const char *name, const char *description, rpc_fn_t fn);
 /** Register the built-in methods (status, ping, rpc.list, ...). Call once. */
 void rpc_register_builtins(void);
+/** Register the test-only methods (test.*); they answer only when app->test_api is on. */
+void rpc_register_test_methods(void);
 
 /** The HTTP route: `/api/status` and `/rpc`. */
 int rpc_route(app_t *app, const char *method, const char *target,

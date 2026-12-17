@@ -8,7 +8,6 @@ if (NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Debug)
 endif ()
 
-option(CDSHNC_TEST_API "Expose test-only methods of the control API" OFF)
 
 find_package(PkgConfig QUIET)
 if (PkgConfig_FOUND)
@@ -31,10 +30,6 @@ if (UV_FOUND AND TARGET PkgConfig::UV)
 else ()
   target_include_directories(c-dshnc PRIVATE ${UV_INCLUDE_DIR})
   target_link_libraries(c-dshnc PRIVATE ${UV_LIBRARY})
-endif ()
-
-if (CDSHNC_TEST_API)
-  target_compile_definitions(c-dshnc PRIVATE CDSHNC_TEST_API=1)
 endif ()
 
 if (WIN32)

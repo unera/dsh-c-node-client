@@ -10,10 +10,13 @@ import { join } from 'node:path'
 
 const BIN = process.env.CDSHNC_BIN || join(process.cwd(), 'build', 'c-dshnc')
 
-function startClient (t) {
+function startClient (t, extraArgs = [], env = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'cdshnc-'))
   const sock = join(dir, 'ctl.sock')
-  const child = spawn(BIN, ['--listen', `unix:${sock}`], { stdio: ['ignore', 'pipe', 'pipe'] })
+  const child = spawn(BIN, ['--listen', `unix:${sock}`, ...extraArgs], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    env: { ...process.env, ...env },
+  })
   const ready = new Promise((resolve, reject) => {
     let out = ''
     let err = ''
@@ -110,6 +113,31 @@ test('rpc reports unknown methods and malformed bodies', async (t) => {
 
   const missing = await call(sock, 'GET', '/nope')
   assert.strictEqual(missing.status, 404)
+})
+
+test('test methods are off unless enabled at runtime', async (t) => {
+  const off = startClient(t)
+  await off.ready
+  const hidden = await call(off.sock, 'POST', '/rpc', { id: 1, method: 'test.echo', params: { value: 'x' } })
+  assert.strictEqual(hidden.json.error.code, 'unknown_method')
+  const listOff = await call(off.sock, 'POST', '/rpc', { id: 2, method: 'rpc.list' })
+  assert.ok(!listOff.json.result.some((m) => m.name.startsWith('test.')))
+
+  const on = startClient(t, ['--test-api'])
+  await on.ready
+  const listed = await call(on.sock, 'POST', '/rpc', { id: 3, method: 'rpc.list' })
+  assert.ok(listed.json.result.some((m) => m.name === 'test.echo'))
+  const echo = await call(on.sock, 'POST', '/rpc', { id: 4, method: 'test.echo', params: { value: 'x' } })
+  assert.deepStrictEqual(echo.json.result, { echo: 'x' })
+  const set = await call(on.sock, 'POST', '/rpc', { id: 5, method: 'test.setstate', params: { epoch: 3, clientEpoch: 9, maxCommandNo: 42, wsConnected: true } })
+  assert.strictEqual(set.json.result.epoch, 3)
+  assert.strictEqual(set.json.result.maxCommandNo, 42)
+  assert.strictEqual(set.json.result.wsConnected, true)
+
+  const fromEnv = startClient(t, [], { CDSHNC_TEST_API: '1' })
+  await fromEnv.ready
+  const viaEnv = await call(fromEnv.sock, 'POST', '/rpc', { id: 6, method: 'test.echo', params: { value: 5 } })
+  assert.deepStrictEqual(viaEnv.json.result, { echo: '5' })
 })
 
 test('SIGTERM stops the client and removes the socket', async (t) => {

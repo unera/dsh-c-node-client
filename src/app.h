@@ -20,6 +20,8 @@ typedef struct app {
   char listen_spec[512];
   /* the address it actually got: for `tcp:127.0.0.1:0` the port is here */
   char listen_address[512];
+  /* test-only methods (test.*) are always compiled in, enabled at runtime */
+  int test_api;
 
   /* protocol state, empty until the remote loop exists */
   int epoch_known;
