@@ -31,6 +31,27 @@ Test-only methods (`test.*`) are always compiled in and are enabled at runtime b
 
 The remote protocol loop is next.
 
+## Config
+
+The same `~/.dshnc/config.yaml` (or `-c <file>`) and `credentials.yaml` as the JS
+client; `DSHNC_HOME` moves the directory. Keys the C client reads so far:
+`server`, `name`, `workdir`, `roots`, `max`, `base`, `approver`,
+`maxConcurrent`, `pingInterval`, `maxPingIntervalFactor`, plus the new
+
+- `control` — where the local control API listens: `unix:/path` or
+  `tcp:127.0.0.1:PORT`; the default is `unix:$XDG_RUNTIME_DIR/c-dshnc.sock`
+  (on Windows `tcp:127.0.0.1:0`);
+- `controlToken` — bearer token the control API requires (also
+  `CDSHNC_CTL_TOKEN` or `--token`), for the loopback case where unix socket
+  permissions do not exist.
+
+A unix socket is created with mode 0600.
+
+## Command line
+
+`--listen <spec>`, `--config/-c <file>`, `--token <token>`, `--test-api`,
+`--version`, `--help`; parsing by the vendored `optparse.h` (public domain).
+
 ## Build
 
 ```sh
@@ -38,8 +59,8 @@ cmake -B build
 cmake --build build
 ```
 
-The only dependency is libuv. Later the build adds a minimal static libcurl for
-HTTP and WebSocket.
+Dependencies: libuv and libyaml (`yaml.h`); later a minimal static libcurl for
+the remote HTTP and WebSocket client.
 
 ## Test
 

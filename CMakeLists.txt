@@ -18,12 +18,31 @@ if (NOT UV_FOUND)
   find_library(UV_LIBRARY NAMES uv libuv REQUIRED)
 endif ()
 
+if (PkgConfig_FOUND)
+  pkg_check_modules(YAML IMPORTED_TARGET yaml-0.1)
+endif ()
+if (YAML_FOUND AND TARGET PkgConfig::YAML)
+  set(YAML_TARGET PkgConfig::YAML)
+else ()
+  find_path(YAML_INCLUDE_DIR yaml.h REQUIRED)
+  find_library(YAML_LIBRARY NAMES yaml REQUIRED)
+  set(YAML_TARGET ${YAML_LIBRARY})
+  set(YAML_NEEDS_INCLUDE 1)
+endif ()
+
 add_executable(c-dshnc
   src/main.c
   src/http.c
   src/rpc.c
   src/json.c
+  src/config.c
+  src/optparse_impl.c
 )
+target_include_directories(c-dshnc PRIVATE third_party)
+if (YAML_NEEDS_INCLUDE)
+  target_include_directories(c-dshnc PRIVATE ${YAML_INCLUDE_DIR})
+endif ()
+target_link_libraries(c-dshnc PRIVATE ${YAML_TARGET})
 
 if (UV_FOUND AND TARGET PkgConfig::UV)
   target_link_libraries(c-dshnc PRIVATE PkgConfig::UV)
@@ -42,8 +61,8 @@ enable_testing()
 find_program(NODE_EXECUTABLE node)
 if (NODE_EXECUTABLE)
   add_test(
-    NAME ipc
+    NAME control
     COMMAND ${CMAKE_COMMAND} -E env CDSHNC_BIN=$<TARGET_FILE:c-dshnc>
-            ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/ipc.test.mjs
+            ${NODE_EXECUTABLE} --test ${CMAKE_CURRENT_SOURCE_DIR}/tests/
   )
 endif ()

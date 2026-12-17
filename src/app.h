@@ -11,10 +11,12 @@
 #include <time.h>
 
 #include "json.h"
+#include "config.h"
 
 #define CDSHNC_VERSION "0.0.1"
 
 typedef struct app {
+  config_t cfg;
   time_t started;
   /* the address the control API listens on, as it was asked for */
   char listen_spec[512];

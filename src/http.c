@@ -6,6 +6,7 @@
 #include <string.h>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -61,6 +62,7 @@ static void close_conn(conn_t *c) {
 typedef struct {
   char method[16];
   char target[2048];
+  char authorization[512];
   size_t content_length;
   size_t header_end;   /* offset of the body in the buffer */
 } parsed_t;
@@ -135,6 +137,9 @@ static int parse_request(const char *buf, size_t len, parsed_t *out, int *too_la
   memcpy(out->target, sp1 + 1, tlen);
   out->target[tlen] = '\0';
 
+  out->authorization[0] = '\0';
+  header_value(buf, header_len, "Authorization", out->authorization, sizeof(out->authorization));
+
   char cl[32];
   out->content_length = 0;
   if (header_value(buf, header_len, "Content-Length", cl, sizeof(cl))) {
@@ -156,6 +161,7 @@ static const char *reason_of(int code) {
     case 200: return "OK";
     case 204: return "No Content";
     case 400: return "Bad Request";
+    case 401: return "Unauthorized";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
@@ -258,10 +264,24 @@ static void on_read(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
   const char *body = c->buf + req.header_end;
   size_t body_len = req.content_length;
 
+  http_server_t *srv = c->srv;
+  const char *need = (srv && srv->app) ? srv->app->cfg.control_token : "";
+  if (need[0]) {
+    char expected[600];
+    snprintf(expected, sizeof(expected), "Bearer %s", need);
+    if (strcmp(req.authorization, expected) != 0) {
+      jbuf_t denied;
+      jb_init(&denied);
+      jb_puts(&denied, "{\"code\":\"unauthorized\",\"message\":\"Authorization: Bearer <controlToken> is required\"}");
+      respond(c, 401, "application/json; charset=utf-8", denied.data, denied.len);
+      jb_free(&denied);
+      return;
+    }
+  }
+
   jbuf_t out;
   jb_init(&out);
   const char *ctype = "application/json; charset=utf-8";
-  http_server_t *srv = c->srv;
   int code = srv && srv->app && srv->handler && srv->handler->route
     ? srv->handler->route(srv->app, req.method, req.target, body, body_len, &out, &ctype)
     : 500;
@@ -329,6 +349,11 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
   uv_stream_t *stream;
 
   if (strncmp(spec, "unix:", 5) == 0) {
+#ifdef _WIN32
+    snprintf(err, errsz, "unix sockets are not supported here: use tcp:127.0.0.1:PORT");
+    free(srv);
+    return -1;
+#else
     const char *path = spec + 5;
     if (!*path) {
       snprintf(err, errsz, "empty unix socket path");
@@ -347,8 +372,13 @@ int http_server_start(uv_loop_t *loop, const char *spec, app_t *app, http_handle
       free(srv);
       return -1;
     }
+#ifndef _WIN32
+    /* the socket belongs to its owner only: the same idea as 0600 on credentials */
+    chmod(path, 0600);
+#endif
     snprintf(srv->address, sizeof(srv->address), "unix:%s", path);
     stream = (uv_stream_t *)&srv->pipe;
+#endif
   } else if (strncmp(spec, "tcp:", 4) == 0) {
     const char *addr = spec + 4;
     char host[128];

@@ -8,6 +8,8 @@
 #include "app.h"
 #include "http.h"
 #include "rpc.h"
+#include "config.h"
+#include "optparse.h"
 
 static void on_signal(uv_signal_t *handle, int signum) {
   (void)signum;
@@ -19,12 +21,18 @@ static void usage(FILE *out) {
           "c-dshnc %s — the dsh-nodes client, in C\n"
           "\n"
           "usage:\n"
-          "  c-dshnc --listen unix:/path/to/control.sock\n"
-          "  c-dshnc --listen tcp:127.0.0.1:0\n"
-          "  c-dshnc --version\n"
-          "  c-dshnc --test-api   also enable the test.* methods (or CDSHNC_TEST_API=1)\n"
+          "  c-dshnc [options]\n"
           "\n"
-          "The local control API speaks HTTP on the address given by --listen:\n"
+          "options:\n"
+          "  -c, --config <file>    config file (default: $DSHNC_HOME/config.yaml)\n"
+          "  -l, --listen <spec>    control API address: unix:/path or tcp:127.0.0.1:PORT\n"
+          "  -t, --token <token>    bearer token for the control API (or CDSHNC_CTL_TOKEN)\n"
+          "      --test-api         also enable the test.* methods (or CDSHNC_TEST_API=1)\n"
+          "      --version          print the version\n"
+          "  -h, --help             this text\n"
+          "\n"
+          "The local control API speaks HTTP on the address from --listen, the `control`\n"
+          "key of the config or the default one:\n"
           "  GET  /api/status   the process and protocol state\n"
           "  POST /rpc          {\"id\":1,\"method\":\"status.get\",\"params\":{}}\n",
           CDSHNC_VERSION);
@@ -32,52 +40,78 @@ static void usage(FILE *out) {
 
 int main(int argc, char **argv) {
   char listen_spec[512] = "";
+  char config_file[1024] = "";
+  char token[512] = "";
   int test_api = 0;
+
   const char *env_test = getenv("CDSHNC_TEST_API");
   if (env_test && (strcmp(env_test, "1") == 0 || strcmp(env_test, "true") == 0)) test_api = 1;
 
-  for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-      usage(stdout);
-      return 0;
+  enum {
+    OPT_TEST_API = 1,
+    OPT_VERSION,
+    OPT_HELP,
+  };
+  struct optparse_long longopts[] = {
+    { "config", 'c', OPTPARSE_REQUIRED },
+    { "listen", 'l', OPTPARSE_REQUIRED },
+    { "token", 't', OPTPARSE_REQUIRED },
+    { "test-api", OPT_TEST_API, OPTPARSE_NONE },
+    { "version", OPT_VERSION, OPTPARSE_NONE },
+    { "help", OPT_HELP, OPTPARSE_NONE },
+    { NULL, 0, OPTPARSE_NONE },
+  };
+  struct optparse options;
+  int option;
+  optparse_init(&options, argv);
+  while ((option = optparse_long(&options, longopts, NULL)) != -1) {
+    switch (option) {
+      case 'c':
+        snprintf(config_file, sizeof(config_file), "%s", options.optarg);
+        break;
+      case 'l':
+        snprintf(listen_spec, sizeof(listen_spec), "%s", options.optarg);
+        break;
+      case 't':
+        snprintf(token, sizeof(token), "%s", options.optarg);
+        break;
+      case OPT_TEST_API:
+        test_api = 1;
+        break;
+      case OPT_VERSION:
+        printf("%s\n", CDSHNC_VERSION);
+        return 0;
+      case OPT_HELP:
+        usage(stdout);
+        return 0;
+      case '?':
+      default:
+        fprintf(stderr, "c-dshnc: %s\n", options.errmsg);
+        usage(stderr);
+        return 2;
     }
-    if (strcmp(argv[i], "--version") == 0) {
-      printf("%s\n", CDSHNC_VERSION);
-      return 0;
-    }
-    if (strcmp(argv[i], "--listen") == 0 && i + 1 < argc) {
-      snprintf(listen_spec, sizeof(listen_spec), "%s", argv[++i]);
-      continue;
-    }
-    if (strcmp(argv[i], "--test-api") == 0) {
-      test_api = 1;
-      continue;
-    }
-    fprintf(stderr, "c-dshnc: unknown argument %s\n", argv[i]);
+  }
+  char *extra = optparse_arg(&options);
+  if (extra != NULL) {
+    fprintf(stderr, "c-dshnc: unexpected argument %s\n", extra);
     usage(stderr);
     return 2;
-  }
-
-  if (!listen_spec[0]) {
-#ifdef _WIN32
-    snprintf(listen_spec, sizeof(listen_spec), "tcp:127.0.0.1:0");
-#else
-    const char *runtime = getenv("XDG_RUNTIME_DIR");
-    if (runtime && runtime[0]) {
-      snprintf(listen_spec, sizeof(listen_spec), "unix:%s/c-dshnc.sock", runtime);
-    } else {
-      snprintf(listen_spec, sizeof(listen_spec), "unix:/tmp/c-dshnc.sock");
-    }
-#endif
   }
 
   app_t app;
   memset(&app, 0, sizeof(app));
   app.started = time(NULL);
-  snprintf(app.listen_spec, sizeof(app.listen_spec), "%s", listen_spec);
+
+  char err[512] = "";
+  if (config_load(&app.cfg, getenv("DSHNC_HOME"), config_file[0] ? config_file : NULL, err, sizeof(err)) != 0) {
+    fprintf(stderr, "c-dshnc: %s\n", err);
+    return 1;
+  }
+  if (listen_spec[0]) snprintf(app.cfg.control, sizeof(app.cfg.control), "%s", listen_spec);
+  if (token[0]) snprintf(app.cfg.control_token, sizeof(app.cfg.control_token), "%s", token);
+  app.test_api = test_api;
   app.client_epoch = 0;
   app.max_commandno = 0;
-  app.test_api = test_api;
 
   rpc_register_builtins();
   rpc_register_test_methods();
@@ -93,12 +127,12 @@ int main(int argc, char **argv) {
   handler.route = rpc_route;
 
   http_server_t *srv = NULL;
-  char err[256] = "";
-  if (http_server_start(&loop, listen_spec, &app, &handler, &srv, err, sizeof(err)) != 0) {
+  if (http_server_start(&loop, app.cfg.control, &app, &handler, &srv, err, sizeof(err)) != 0) {
     fprintf(stderr, "c-dshnc: %s\n", err);
     uv_loop_close(&loop);
     return 1;
   }
+  snprintf(app.listen_spec, sizeof(app.listen_spec), "%s", app.cfg.control);
   snprintf(app.listen_address, sizeof(app.listen_address), "%s", http_server_address(srv));
 
   uv_signal_t sigint, sigterm;

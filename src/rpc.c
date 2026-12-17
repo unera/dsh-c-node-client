@@ -55,6 +55,25 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_printf(out, ",\"uptimeSeconds\":%ld", uptime);
   jb_puts(out, ",\"listen\":");
   jb_json_str(out, app->listen_address);
+  if (app->cfg.server[0]) {
+    jb_puts(out, ",\"server\":");
+    jb_json_str(out, app->cfg.server);
+  } else {
+    jb_puts(out, ",\"server\":null");
+  }
+  jb_printf(out, ",\"hasToken\":%s", app->cfg.token[0] ? "true" : "false");
+  jb_printf(out, ",\"controlToken\":%s", app->cfg.control_token[0] ? "true" : "false");
+  jb_puts(out, ",\"workdir\":");
+  if (app->cfg.workdir[0]) jb_json_str(out, app->cfg.workdir);
+  else jb_puts(out, "null");
+  jb_puts(out, ",\"max\":");
+  jb_json_str(out, app->cfg.max);
+  jb_puts(out, ",\"base\":");
+  jb_json_str(out, app->cfg.base);
+  jb_puts(out, ",\"approver\":");
+  jb_json_str(out, app->cfg.approver);
+  jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
+  jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
   if (app->epoch_known) jb_printf(out, ",\"epoch\":%ld", app->epoch);
   else jb_puts(out, ",\"epoch\":null");
   jb_printf(out, ",\"clientEpoch\":%ld", app->client_epoch);
