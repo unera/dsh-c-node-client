@@ -74,6 +74,17 @@ static void take_roots(yaml_document_t *doc, const yaml_node_t *map, config_t *c
   }
 }
 
+static void take_ask(yaml_document_t *doc, const yaml_node_t *root, config_t *cfg) {
+  const yaml_node_t *ask = map_get(doc, root, "ask");
+  if (!ask || ask->type != YAML_MAPPING_NODE) return;
+  const yaml_node_t *local = map_get(doc, ask, "local");
+  if (!local || local->type != YAML_MAPPING_NODE) return;
+  const char *en = scalar_of(map_get(doc, local, "enabled"));
+  if (en) cfg->approval_enabled = (strcmp(en, "true") == 0 || strcmp(en, "1") == 0);
+  const char *cmd = scalar_of(map_get(doc, map_get(doc, local, "tool"), "command"));
+  if (cmd) copy_str(cfg->approval_command, sizeof(cfg->approval_command), cmd);
+}
+
 static void take_signals(yaml_document_t *doc, const yaml_node_t *root, config_t *cfg) {
   const yaml_node_t *sig = map_get(doc, root, "signals");
   if (!sig || sig->type != YAML_MAPPING_NODE) return;
@@ -134,6 +145,8 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     cfg->max_ping_interval_factor = take_int(&doc, root, "maxPingIntervalFactor", cfg->max_ping_interval_factor);
     take_roots(&doc, root, cfg);
     take_signals(&doc, root, cfg);
+    take_ask(&doc, root, cfg);
+    cfg->approval_ttl_seconds = take_int(&doc, root, "approvalTtlSeconds", cfg->approval_ttl_seconds);
 
     /* the old shape: `policy: {url: {rules}}` — flatten it, like the JS client */
     const yaml_node_t *policy = map_get(&doc, root, "policy");
@@ -257,6 +270,8 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   copy_str(cfg->base, sizeof(cfg->base), "rw");
   copy_str(cfg->approver, sizeof(cfg->approver), "none");
   cfg->max_concurrent = 5;
+  cfg->approval_enabled = 0;
+  cfg->approval_ttl_seconds = 86400;
   cfg->sigint_timeout = 5.0;
   cfg->sigterm_timeout = 0.2;
   cfg->arena_bytes = 1024 * 1024;

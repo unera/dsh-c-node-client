@@ -6,7 +6,7 @@ import assert from 'node:assert'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -842,4 +842,120 @@ test('FLUSH is a barrier: it answers only after the running commands finish', as
   assert.strictEqual(rb.ok, true)
   assert.match(rb.results[0].text, /"flushed":true/)
   assert.deepStrictEqual(order, ['work', 'flush'])
+})
+
+test('a local approver asks the human and reports allow/deny', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-approve-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const dump = join(dir, 'dump.txt')
+  const script = join(dir, 'ask.sh')
+  writeFileSync(script, [
+    '#!/bin/sh',
+    `{ echo "arg=$1"; echo "mode=$DSHNC_APPROVAL_MODE"; echo "id=$DSHNC_APPROVAL_ID"; echo "session=$DSHNC_SESSION"; echo "question=$DSHNC_QUESTION"; echo "call=$DSHNC_CALL"; echo "for=$DSHNC_APPROVAL_FOR"; echo "about=$DSHNC_APPROVAL_ABOUT"; echo "stdin:"; cat; } > ${dump}`,
+    'if [ "$DSHNC_APPROVAL_MODE" = "deny" ]; then exit 1; fi',
+    'if [ "$DSHNC_APPROVAL_MODE" = "timeout" ]; then sleep 5; exit 0; fi',
+    'exit 0',
+    '',
+  ].join('\n'))
+  const home = makeHome(t, fake, {
+    ask: `\n  local:\n    enabled: true\n    tool:\n      command: "/bin/sh ${script} %s"`,
+  })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r = fake.waitResult(101)
+  fake.queue.push({
+    seq: 101, api: -1, method: '#INTERNAL.APPROVE', timeout: 5,
+    args: { id: 'q1', mode: 'rw', text: 'позволить запись?', for: { node: 7, name: 'nbw' } },
+    session: 'sess-1', question: { rootCallId: 'root-1', callId: 'call-1' },
+  })
+  fake.maxCommandno = 101
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.ok, true)
+  assert.strictEqual(res.code, 'approved')
+  const verdict = JSON.parse(res.results[0].text)
+  assert.strictEqual(verdict.approved, true)
+  assert.strictEqual(verdict.outcome, 'allow')
+
+  const seen = readFileSync(dump, 'utf8')
+  assert.match(seen, /arg=позволить запись\?/)
+  assert.match(seen, /mode=rw/)
+  assert.match(seen, /id=q1/)
+  assert.match(seen, /session=sess-1/)
+  assert.match(seen, /question=root-1/)
+  assert.match(seen, /call=call-1/)
+  assert.match(seen, /for=7/)
+  assert.match(seen, /about=self/)
+  assert.match(seen, /"text":"позволить запись\?"/)
+
+  // a "no" from the human is an answer, not a failed command
+  const r2 = fake.waitResult(102)
+  fake.queue.push({
+    seq: 102, api: -1, method: '#INTERNAL.APPROVE', timeout: 5,
+    args: { id: 'q2', mode: 'deny', text: 'нельзя' },
+  })
+  fake.maxCommandno = 102
+  fake.pushState()
+  const res2 = await r2
+  assert.strictEqual(res2.ok, true)
+  assert.strictEqual(res2.code, 'deny')
+  assert.strictEqual(JSON.parse(res2.results[0].text).approved, false)
+})
+
+test('without a configured approver the answer is honest and the command still ok', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r = fake.waitResult(103)
+  fake.queue.push({
+    seq: 103, api: -1, method: '#INTERNAL.APPROVE', timeout: 5,
+    args: { id: 'q3', mode: 'rw', text: 'вопрос' },
+  })
+  fake.maxCommandno = 103
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.ok, false)
+  assert.strictEqual(res.code, 'no_local_approver')
+})
+
+test('an approval dialogue can be cancelled by its seq', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-approve2-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const script = join(dir, 'slow.sh')
+  writeFileSync(script, '#!/bin/sh\nsleep 5\nexit 0\n')
+  const home = makeHome(t, fake, {
+    ask: `\n  local:\n    enabled: true\n    tool:\n      command: "/bin/sh ${script} %s"`,
+  })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r = fake.waitResult(104)
+  const killer = fake.waitResult(105)
+  fake.queue.push({
+    seq: 104, api: -1, method: '#INTERNAL.APPROVE', timeout: 30,
+    args: { id: 'q4', mode: 'rw', text: 'долгий вопрос' },
+  })
+  fake.maxCommandno = 104
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'dialogue running')
+
+  fake.queue.push({ seq: 105, api: -1, method: '#INTERNAL.CANCEL', args: { seq: 104 }, timeout: 5 })
+  fake.maxCommandno = 105
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.ok, true)
+  assert.strictEqual(res.code, 'cancelled')
+  assert.strictEqual(JSON.parse(res.results[0].text).outcome, 'cancelled')
+  await killer
 })

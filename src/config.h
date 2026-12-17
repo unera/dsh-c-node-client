@@ -33,6 +33,9 @@ typedef struct config {
   char max[16];
   char base[16];
   char approver[32];
+  int approval_enabled;        /* ask.local.enabled */
+  char approval_command[1024];  /* ask.local.tool.command */
+  int approval_ttl_seconds;    /* approvalTtlSeconds, default 86400 */
   int max_concurrent;
   double sigint_timeout;       /* seconds to drain on SIGINT */
   double sigterm_timeout;      /* seconds to drain on SIGTERM */

@@ -67,6 +67,10 @@ client; `DSHNC_HOME` moves the directory. Keys the C client reads so far:
 - `signals` — how long a drain may take:
   `signals: { int: { timeout: 5.0 }, term: { timeout: 0.2 } }`; a `timeout` of
   0 or less waits without a limit;
+- `ask.local.enabled` / `ask.local.tool.command` — the local approval tool for
+  `#INTERNAL.APPROVE` (the question text goes into `%s` in the template or to
+  stdin when there is no `%s`; JSON payload and `DSHNC_APPROVAL_*` env describe
+  the question); `approvalTtlSeconds` bounds the dialogue (default 86400);
 - `controlToken` — bearer token the control API requires (also
   `CDSHNC_CTL_TOKEN` or `--token`), for the loopback case where unix socket
   permissions do not exist.

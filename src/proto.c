@@ -38,6 +38,7 @@ typedef struct slot {
   char *cwd;
   int has_cwd;
   int timeout_s;
+  time_t started;
   char *stdin_data;
   size_t stdin_len;
 
@@ -46,6 +47,7 @@ typedef struct slot {
   size_t out_total;
   size_t err_total;
   int cancelled;
+  int is_approve; /* this slot runs the local approval dialogue */
   int flush_wait; /* a #INTERNAL.FLUSH barrier waiting for the other slots */
 
   uv_process_t proc;
@@ -640,7 +642,27 @@ static void slot_build_result(slot_t *s) {
     s->result_body = OOM_RESULT;
     return;
   }
-  if (s->spawn_failed) {
+  if (s->is_approve) {
+    const char *outcome = "deny";
+    if (s->spawn_failed) outcome = "failed";
+    else if (s->cancelled) outcome = "cancelled";
+    else if (s->timed_out) outcome = "timeout";
+    else if (s->exit_status == 0 && !s->term_signal) outcome = "allow";
+    int approved = strcmp(outcome, "allow") == 0;
+    long seconds = (long)(time(NULL) - s->started);
+    if (seconds < 0) seconds = 0;
+    jb_puts(&b, "{\"ok\":true,\"code\":");
+    jb_json_str(&b, approved ? "approved" : outcome);
+    jb_puts(&b, ",\"message\":");
+    jb_json_str(&b, approved ? "ok" : outcome);
+    jb_puts(&b, ",\"results\":[{\"type\":\"text\",\"text\":");
+    jbuf_t text;
+    jb_init_arena(&text, &s->arena, 128);
+    jb_printf(&text, "{\"approved\":%s,\"outcome\":\"%s\",\"seconds\":%ld}",
+              approved ? "true" : "false", outcome, seconds);
+    jb_json_str(&b, text.data ? text.data : "{}");
+    jb_puts(&b, "}]}");
+  } else if (s->spawn_failed) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"internal\",\"message\":\"cannot spawn the shell\"}");
   } else if (s->cancelled) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"cancelled\",\"message\":\"the call was cancelled\"}");
@@ -815,7 +837,7 @@ static void on_stdin_written(uv_write_t *req, int status);
  * added when there is none. The array lives in the slot arena, as everything
  * else about this command.
  */
-static char **slot_env_utf8(slot_t *s) {
+static char **slot_env_build(slot_t *s, const char *const *extra, int extra_count) {
   char **env = NULL;
   int utf8 = 0;
   int count = 0;
@@ -833,10 +855,11 @@ static char **slot_env_utf8(slot_t *s) {
       }
     }
   }
-  env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + 3));
+  env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 3));
   if (!env) return NULL;
   int i = 0;
   for (char **e = environ; *e; e++) env[i++] = *e;
+  for (int k = 0; k < extra_count; k++) env[i++] = (char *)extra[k];
   if (!utf8) {
     const char *c = arena_strdup(&s->arena, "LC_ALL=C.UTF-8");
     if (c) env[i++] = (char *)c;
@@ -846,29 +869,14 @@ static char **slot_env_utf8(slot_t *s) {
 }
 #endif
 
-static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s) {
+static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
+                       const char *stdin_data, size_t stdin_len) {
   proto_t *p = s->p;
   uv_loop_t *loop = p->loop;
-  s->command = arena_strdup(&s->arena, command);
-  if (cwd && *cwd) {
-    s->cwd = arena_strdup(&s->arena, cwd);
-    s->has_cwd = 1;
+  if (stdin_data && stdin_len > 0) {
+    s->stdin_data = arena_strdup(&s->arena, stdin_data);
+    s->stdin_len = stdin_len;
   }
-  s->timeout_s = timeout_s > 0 ? timeout_s : 60;
-  if (!s->command) {
-    s->spawn_failed = 1;
-    s->proc_exited = 1;
-    s->out_closed = 1;
-    s->err_closed = 1;
-    slot_try_finish(s);
-    return;
-  }
-
-  char *argv[4];
-  argv[0] = "/bin/sh";
-  argv[1] = "-c";
-  argv[2] = s->command;
-  argv[3] = NULL;
 
   uv_process_options_t opts;
   memset(&opts, 0, sizeof(opts));
@@ -876,10 +884,8 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   opts.args = argv;
   opts.exit_cb = on_slot_exit;
   opts.flags = UV_PROCESS_DETACHED;
-  if (s->has_cwd) opts.cwd = s->cwd;
-#ifndef _WIN32
-  opts.env = slot_env_utf8(s);
-#endif
+  if (cwd && *cwd) opts.cwd = cwd;
+  opts.env = env;
 
   uv_stdio_container_t stdio[3];
   memset(stdio, 0, sizeof(stdio));
@@ -888,8 +894,11 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     stdio[0].flags = UV_CREATE_PIPE | UV_READABLE_PIPE;
     stdio[0].data.stream = (uv_stream_t *)&s->in_pipe;
   }
-  stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
-  stdio[1].data.stream = (uv_stream_t *)&s->out_pipe;
+  stdio[1].flags = UV_IGNORE; /* stdout is not needed: only the exit code counts */
+  if (!s->is_approve) {
+    stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+    stdio[1].data.stream = (uv_stream_t *)&s->out_pipe;
+  }
   stdio[2].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
   stdio[2].data.stream = (uv_stream_t *)&s->err_pipe;
   opts.stdio = stdio;
@@ -899,10 +908,12 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   s->timer.data = s;
   s->timer_open = 1;
   s->open_handles++;
-  uv_pipe_init(loop, &s->out_pipe, 0);
-  s->out_pipe.data = s;
-  s->out_open = 1;
-  s->open_handles++;
+  if (!s->is_approve) {
+    uv_pipe_init(loop, &s->out_pipe, 0);
+    s->out_pipe.data = s;
+    s->out_open = 1;
+    s->open_handles++;
+  }
   uv_pipe_init(loop, &s->err_pipe, 0);
   s->err_pipe.data = s;
   s->err_open = 1;
@@ -927,6 +938,7 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   s->proc.data = s;
   s->proc_open = 1;
   s->open_handles++;
+  if (s->is_approve) s->out_closed = 1; /* no stdout pipe for the approver */
   if (s->stdin_data && s->stdin_len > 0) {
     uv_write_t *w = arena_alloc(&s->arena, sizeof(*w));
     if (w) {
@@ -942,10 +954,229 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     s->in_open = 0;
     uv_close((uv_handle_t *)&s->in_pipe, on_slot_handle_closed);
   }
-  uv_read_start((uv_stream_t *)&s->out_pipe, on_slot_alloc, on_slot_pipe);
+  if (!s->is_approve) uv_read_start((uv_stream_t *)&s->out_pipe, on_slot_alloc, on_slot_pipe);
   uv_read_start((uv_stream_t *)&s->err_pipe, on_slot_alloc, on_slot_pipe);
   uv_timer_start(&s->timer, on_slot_timeout, (uint64_t)s->timeout_s * 1000, 0);
   s->timer_started = 1;
+}
+
+static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s) {
+  s->command = arena_strdup(&s->arena, command);
+  if (cwd && *cwd) {
+    s->cwd = arena_strdup(&s->arena, cwd);
+    s->has_cwd = 1;
+  }
+  s->timeout_s = timeout_s > 0 ? timeout_s : 60;
+  if (!s->command) {
+    s->spawn_failed = 1;
+    s->proc_exited = 1;
+    s->out_closed = 1;
+    s->err_closed = 1;
+    slot_try_finish(s);
+    return;
+  }
+  char *argv[4];
+  argv[0] = "/bin/sh";
+  argv[1] = "-c";
+  argv[2] = s->command;
+  argv[3] = NULL;
+  char **env = slot_env_build(s, NULL, 0);
+  slot_spawn(s, argv, env, s->has_cwd ? s->cwd : NULL, s->stdin_data, s->stdin_len);
+}
+
+/* ── #INTERNAL.APPROVE: ask the human on this machine ────────────────── */
+
+/* Split a command template into arguments, respecting quotes (no shell). */
+static int split_args(slot_t *s, const char *tmpl, const char *prompt, int has_placeholder,
+                      char ***out_argv) {
+  int cap = 16;
+  int count = 0;
+  char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
+  if (!argv) return 0;
+  jbuf_t cur;
+  jb_init_arena(&cur, &s->arena, 256);
+  int have = 0;
+  char quote = 0;
+  for (const char *p = tmpl;; p++) {
+    char ch = *p;
+    if (ch == '\0') break;
+    if (quote) {
+      if (ch == quote) quote = 0;
+      else { jb_putc(&cur, ch); have = 1; }
+      continue;
+    }
+    if (ch == '"' || ch == '\'') { quote = ch; have = 1; continue; }
+    if (ch == ' ' || ch == '\t' || ch == '\n') {
+      if (have) {
+        if (count + 1 >= cap) {
+          char **next = arena_alloc(&s->arena, sizeof(char *) * (size_t)(cap * 2));
+          if (!next) return 0;
+          memcpy(next, argv, sizeof(char *) * (size_t)count);
+          argv = next;
+          cap *= 2;
+        }
+        argv[count++] = cur.data ? cur.data : arena_strdup(&s->arena, "");
+        jb_init_arena(&cur, &s->arena, 256);
+        have = 0;
+      }
+      continue;
+    }
+    jb_putc(&cur, ch);
+    have = 1;
+  }
+  if (have) {
+    if (count + 1 >= cap) {
+      char **next = arena_alloc(&s->arena, sizeof(char *) * (size_t)(cap * 2));
+      if (!next) return 0;
+      memcpy(next, argv, sizeof(char *) * (size_t)count);
+      argv = next;
+      cap *= 2;
+    }
+    argv[count++] = cur.data ? cur.data : arena_strdup(&s->arena, "");
+  }
+  if (!count) return 0;
+  if (has_placeholder) {
+    for (int i = 0; i < count; i++) {
+      const char *arg = argv[i];
+      if (!strstr(arg, "%s")) continue;
+      jbuf_t repl;
+      jb_init_arena(&repl, &s->arena, strlen(arg) + strlen(prompt) + 16);
+      for (const char *q = arg; *q;) {
+        if (q[0] == '%' && q[1] == 's') {
+          jb_puts(&repl, prompt);
+          q += 2;
+        } else {
+          jb_putc(&repl, *q++);
+        }
+      }
+      argv[i] = repl.data ? repl.data : (char *)arg;
+    }
+  }
+  argv[count] = NULL;
+  *out_argv = argv;
+  return count;
+}
+
+static void slot_start_approve(slot_t *s, const jval_t *cmd) {
+  proto_t *p = s->p;
+  s->is_approve = 1;
+  if (!p->app->cfg.approval_enabled || !p->app->cfg.approval_command[0]) {
+    slot_answer_static(s, "{\"ok\":false,\"code\":\"no_local_approver\",\"message\":\"no local approver configured: ask.local.enabled and ask.local.tool.command are needed\"}");
+    return;
+  }
+  const jval_t *args = json_obj_get(cmd, "args");
+  const char *prompt = json_str(json_obj_get(args, "text"), "");
+  const char *mode = json_str(json_obj_get(args, "mode"), "");
+  const char *session = json_str(json_obj_get(cmd, "session"), "");
+  const jval_t *question = json_obj_get(cmd, "question");
+  const char *root_call = json_str(json_obj_get(question, "rootCallId"), "");
+  const char *call_id = json_str(json_obj_get(question, "callId"), "");
+  const jval_t *afor = json_obj_get(args, "for");
+  const jval_t *fnode = json_obj_get(afor, "node");
+  const char *fname = json_str(json_obj_get(afor, "name"), "");
+  char idbuf[64] = "";
+  const jval_t *idv = json_obj_get(args, "id");
+  if (idv && idv->type == J_NUM) snprintf(idbuf, sizeof(idbuf), "%g", idv->num);
+  else if (idv && idv->type == J_STR) snprintf(idbuf, sizeof(idbuf), "%s", idv->str);
+  char forbuf[64] = "";
+  if (fnode && fnode->type == J_NUM) snprintf(forbuf, sizeof(forbuf), "%ld", (long)fnode->num);
+  else if (fnode && fnode->type == J_STR) snprintf(forbuf, sizeof(forbuf), "%s", fnode->str);
+  const char *about = "self";
+  if (forbuf[0] && p->app->node_id && (long)(fnode && fnode->type == J_NUM ? fnode->num : 0) != p->app->node_id) about = "other";
+  if (fnode && fnode->type == J_NUM) {
+    if (p->app->node_id && (long)fnode->num != p->app->node_id) about = "other";
+  }
+
+  char timeout_buf[32] = "";
+  const jval_t *tv = json_obj_get(cmd, "timeout");
+  if (tv && tv->type == J_NUM && (long)tv->num > 0) snprintf(timeout_buf, sizeof(timeout_buf), "%ld", (long)tv->num);
+
+  /* the structured payload the tool gets on stdin (when the template has %s) */
+  jbuf_t payload;
+  jb_init_arena(&payload, &s->arena, 1024);
+  jb_puts(&payload, "{\"id\":");
+  jb_json_str(&payload, idbuf);
+  jb_puts(&payload, ",\"mode\":");
+  jb_json_str(&payload, mode);
+  jb_puts(&payload, ",\"text\":");
+  jb_json_str(&payload, prompt);
+  jb_puts(&payload, ",\"session\":");
+  if (session[0]) jb_json_str(&payload, session); else jb_puts(&payload, "null");
+  jb_puts(&payload, ",\"question\":");
+  if (question && question->type == J_OBJ) {
+    jb_puts(&payload, "{\"rootCallId\":");
+    jb_json_str(&payload, root_call);
+    jb_puts(&payload, ",\"callId\":");
+    jb_json_str(&payload, call_id);
+    jb_puts(&payload, "}");
+  } else {
+    jb_puts(&payload, "null");
+  }
+  jb_puts(&payload, ",\"for\":");
+  if (afor && afor->type == J_OBJ) {
+    jb_puts(&payload, "{\"node\":");
+    if (fnode && fnode->type == J_NUM) jb_printf(&payload, "%ld", (long)fnode->num);
+    else jb_puts(&payload, "null");
+    jb_puts(&payload, ",\"name\":");
+    jb_json_str(&payload, fname);
+    jb_puts(&payload, "}");
+  } else {
+    jb_puts(&payload, "null");
+  }
+  jb_puts(&payload, ",\"about\":");
+  jb_json_str(&payload, about);
+  jb_puts(&payload, "}");
+  if (payload.oom) {
+    slot_answer_static(s, OOM_RESULT);
+    return;
+  }
+
+  /* environment for the tool: identifiers through which it can remember a
+     standing answer ("until the end of the session/question") */
+  const char *const env_keys[] = {
+    "DSHNC_APPROVAL_ID", "DSHNC_APPROVAL_MODE", "DSHNC_SESSION", "DSHNC_QUESTION",
+    "DSHNC_CALL", "DSHNC_APPROVAL_FOR", "DSHNC_APPROVAL_FOR_NAME", "DSHNC_APPROVAL_ABOUT"
+  };
+  const char *vals[8];
+  (void)env_keys;
+  vals[0] = idbuf;
+  vals[1] = mode;
+  vals[2] = session;
+  vals[3] = root_call;
+  vals[4] = call_id;
+  vals[5] = forbuf;
+  vals[6] = fname;
+  vals[7] = about;
+  const char *names[8] = {
+    "DSHNC_APPROVAL_ID=", "DSHNC_APPROVAL_MODE=", "DSHNC_SESSION=", "DSHNC_QUESTION=",
+    "DSHNC_CALL=", "DSHNC_APPROVAL_FOR=", "DSHNC_APPROVAL_FOR_NAME=", "DSHNC_APPROVAL_ABOUT="
+  };
+  const char *extra[8];
+  char *extra_buf[8];
+  for (int i = 0; i < 8; i++) {
+    size_t n = strlen(names[i]) + strlen(vals[i]) + 1;
+    char *e = arena_alloc(&s->arena, n);
+    if (e) snprintf(e, n, "%s%s", names[i], vals[i]);
+    extra_buf[i] = e;
+    extra[i] = e;
+  }
+  char **env = slot_env_build(s, extra, 8);
+
+  const char *tmpl = p->app->cfg.approval_command;
+  int has_placeholder = strstr(tmpl, "%s") != NULL;
+  char **argv = NULL;
+  if (!split_args(s, tmpl, prompt, has_placeholder, &argv)) {
+    slot_answer_static(s, "{\"ok\":true,\"code\":\"failed\",\"message\":\"failed\",\"results\":[{\"type\":\"text\",\"text\":\"{\\\"approved\\\":false,\\\"outcome\\\":\\\"failed\\\"}\"}]}");
+    return;
+  }
+  int timeout_s = p->app->cfg.approval_ttl_seconds > 0 ? p->app->cfg.approval_ttl_seconds : 86400;
+  if (tv && tv->type == J_NUM && (long)tv->num > 0) timeout_s = (int)tv->num;
+  s->timeout_s = timeout_s;
+  log_info("command seq=%ld: approve (timeout=%ds)", s->seq, timeout_s);
+  /* %s in the template: the text goes into the argument, JSON to stdin;
+     no %s: the text itself goes to stdin */
+  if (has_placeholder) slot_spawn(s, argv, env, NULL, payload.data ? payload.data : "{}", payload.len);
+  else slot_spawn(s, argv, env, NULL, prompt, strlen(prompt));
 }
 
 /* A quick answer (control commands, refusals): the body is static memory,
@@ -989,8 +1220,10 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->out_total = 0;
   s->err_total = 0;
   s->cancelled = 0;
+  s->is_approve = 0;
   s->flush_wait = 0;
   s->in_open = 0;
+  s->started = time(NULL);
   s->state = SLOT_RUNNING;
   const jval_t *seq_v = json_obj_get(cmd, "seq");
   s->seq = (seq_v && seq_v->type == J_NUM) ? (long)seq_v->num : 0;
@@ -1036,6 +1269,10 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     } else {
       slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"cancelled\\\":false,\\\"reason\\\":\\\"no_such_process\\\"}\"}]}");
     }
+    return;
+  }
+  if (strcmp(method, "#INTERNAL.APPROVE") == 0) {
+    slot_start_approve(s, cmd);
     return;
   }
   if (strncmp(method, "#INTERNAL.", 10) == 0) {
