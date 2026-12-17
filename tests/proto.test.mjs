@@ -93,9 +93,11 @@ class FakeNode {
         this.announceEpochMismatch = false
         return json(409, { code: 'epoch-mismatch', message: 'stale epoch' })
       }
+      const announced = Array.isArray(entry.body?.apis) ? entry.body.apis : []
+      this.apis = announced.map((a, i) => ({ id: i + 1, name: a.name, version: a.version }))
       return json(200, {
         node: this.nodeId,
-        apis: [{ id: 1, name: 'shell', version: '1' }],
+        apis: this.apis,
         warnings: [],
         epoch: this.epoch,
         max_commandno: this.maxCommandno,
@@ -129,6 +131,12 @@ class FakeNode {
       return json(200, { seq, ok: Boolean(entry.body?.ok) })
     }
     return json(404, { code: 'not_found', message: url.pathname })
+  }
+
+  apiId (name) {
+    const a = (this.apis ?? []).find((x) => x.name === name)
+    if (!a) throw new Error(`api ${name} was not announced`)
+    return a.id
   }
 
   pushState (ws = this.ws) {
@@ -958,4 +966,148 @@ test('an approval dialogue can be cancelled by its seq', async (t) => {
   assert.strictEqual(res.code, 'cancelled')
   assert.strictEqual(JSON.parse(res.results[0].text).outcome, 'cancelled')
   await killer
+})
+
+
+test('announce declares shell, session and files with own versions and rules', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  const announce = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'announce')
+  const names = announce.body.apis.map((a) => a.name)
+  assert.deepStrictEqual(names, ['shell', 'session', 'files'])
+  for (const api of announce.body.apis) {
+    assert.match(api.version, /^c-dshnc-\d+\.\d+\.\d+$/, `api ${api.name} has its own version`)
+    assert.ok(Array.isArray(api.methods) && api.methods.length >= 1)
+    for (const m of api.methods) assert.ok(m.args && typeof m.args === 'object')
+  }
+  const rules = announce.body.applyRules ?? []
+  assert.ok(rules.some((r) => r.api === 'session' && r.method === 'chdir' && r.rule === 'flushAround'))
+  assert.ok(rules.some((r) => r.api === 'session' && r.method === 'ping' && r.rule === 'timing'))
+  assert.ok(announce.body.apis.some((a) => a.name === 'files' && a.methods.some((m) => m.method === 'edit')))
+})
+
+test('session: cwd, mkdir, chdir, id and ping', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-sess-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const sid = fake.apiId('session')
+
+  const call = async (seq, method, extra = {}) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: sid, method, args: {}, timeout: 10, session: 'sess-1', ...extra })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  const id = await call(201, 'id')
+  assert.strictEqual(id.ok, true)
+  assert.deepStrictEqual(JSON.parse(id.results[0].text), { session: 'sess-1', node: 7 })
+
+  const ping = await call(202, 'ping')
+  const pj = JSON.parse(ping.results[0].text)
+  assert.strictEqual(typeof pj.upSeconds, 'number')
+  assert.strictEqual(pj.platform, 'linux')
+  assert.strictEqual(typeof ping.now, 'number', 'the timing rule needs the node clock')
+
+  const cwd = await call(203, 'cwd')
+  assert.strictEqual(cwd.results[0].text, join(dir, 'sess-1'))
+
+  const mk = await call(204, 'mkdir', { args: { path: join(dir, 'sess-1', 'sub') } })
+  assert.strictEqual(mk.ok, true)
+  assert.match(mk.results[0].text, /created":true/)
+
+  const ch = await call(205, 'chdir', { args: { path: join(dir, 'sess-1', 'sub') } })
+  assert.strictEqual(ch.ok, true)
+  assert.strictEqual(ch.results[0].text, join(dir, 'sess-1', 'sub'))
+  const cwd2 = await call(206, 'cwd')
+  assert.strictEqual(cwd2.results[0].text, join(dir, 'sess-1', 'sub'))
+
+  // chdir outside the roots is refused
+  const denied = await call(207, 'chdir', { args: { path: '/etc' } })
+  assert.strictEqual(denied.ok, false)
+  assert.strictEqual(denied.code, 'workdir_denied')
+
+  // an exec of that session starts in its directory
+  const r = fake.waitResult(208)
+  fake.queue.push({
+    seq: 208, api: fake.apiId('shell'), method: 'exec',
+    args: { command: 'pwd' }, timeout: 10, session: 'sess-1', sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 208
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.results[0].text.trim(), join(dir, 'sess-1', 'sub'))
+})
+
+test('files: write, read, edit, list, stat and path denial', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-files-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const fid = fake.apiId('files')
+  const file = join(dir, 'test.txt')
+
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: fid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  const w = await call(301, 'write', { path: file, content: 'привет\n' })
+  assert.strictEqual(w.ok, true, JSON.stringify(w))
+  const wj = JSON.parse(w.results[0].text)
+  assert.strictEqual(wj.path, file)
+  assert.ok(wj.version)
+
+  const r = await call(302, 'read', { path: file })
+  const rj = JSON.parse(r.results[0].text)
+  assert.strictEqual(rj.text, 'привет\n')
+  assert.strictEqual(rj.size, Buffer.byteLength('привет\n'))
+  assert.strictEqual(rj.truncated, false)
+
+  // a stale version is refused
+  const stale = await call(303, 'write', { path: file, content: 'x', ifVersion: '1-1' })
+  assert.strictEqual(stale.ok, false)
+  assert.strictEqual(stale.code, 'stale')
+
+  const e = await call(304, 'edit', { path: file, old: 'привет', new: 'пока', ifVersion: rj.version })
+  assert.strictEqual(e.ok, true)
+  assert.strictEqual(JSON.parse(e.results[0].text).replaced, 1)
+
+  const ambiguousFile = join(dir, 'dup.txt')
+  await call(305, 'write', { path: ambiguousFile, content: 'a a' })
+  const ambiguous = await call(306, 'edit', { path: ambiguousFile, old: 'a', new: 'b' })
+  assert.strictEqual(ambiguous.ok, false)
+  assert.strictEqual(ambiguous.code, 'ambiguous_edit')
+  const all = await call(307, 'edit', { path: ambiguousFile, old: 'a', new: 'b', replaceAll: true })
+  assert.strictEqual(JSON.parse(all.results[0].text).replaced, 2)
+
+  const l = await call(308, 'list', { path: dir })
+  const lj = JSON.parse(l.results[0].text)
+  assert.ok(lj.entries.some((e) => e.name === 'test.txt' && e.type === 'file'))
+
+  const s = await call(309, 'stat', { path: file })
+  const sj = JSON.parse(s.results[0].text)
+  assert.strictEqual(sj.exists, true)
+  assert.strictEqual(typeof sj.version, 'string')
+  const missing = await call(310, 'stat', { path: join(dir, 'nope') })
+  assert.strictEqual(JSON.parse(missing.results[0].text).exists, false)
+
+  const denied = await call(311, 'read', { path: '/etc/hostname' })
+  assert.strictEqual(denied.ok, false)
+  assert.strictEqual(denied.code, 'path_denied')
 })

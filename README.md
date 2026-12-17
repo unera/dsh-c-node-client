@@ -27,7 +27,16 @@ a `state` frame), never recomputed by the client.
   client does not bring a stale connection counter to the server;
 - `shell.exec`: stdout/stderr clipped at 48 KiB with a marker showing the real
   size, stderr marked `[stderr] `, `stdin` fed to the command, `#INTERNAL.CANCEL`
-  kills the running process group;
+  kills the running process group, `#INTERNAL.FLUSH` is a real barrier,
+  `#INTERNAL.APPROVE` runs the local approver tool from `ask.local`;
+- `session`: `chdir`, `mkdir`, `cwd`, `id`, `version`, `ping` (rules `flushAround`
+  for chdir and `timing` for ping in announce's `applyRules`); session directories
+  are kept in `<home>/c-dshnc.sessions`;
+- `files`: `read`, `write`, `edit`, `list`, `stat`, `mkdir` inside the allowed
+  roots; atomic writes, `ifVersion` staleness check, `ambiguous_edit`;
+- every announced api carries the client's own version `c-dshnc-<version>`, so
+  the server never merges it with the JS client's contract;
+- every result carries `now` (node clock) for the `timing` rule;
 - parallel commands: `maxConcurrent` slots (default 5), each with its own arena
   (`arenaBytes`, default 1 MiB); a command and its result are built from that
   arena, reset when the slot is free again; a result that does not fit is

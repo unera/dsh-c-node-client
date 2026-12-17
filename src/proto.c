@@ -1,9 +1,17 @@
 #include "proto.h"
 
+#include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <time.h>
+#ifndef _WIN32
+#include <limits.h>
+#include <unistd.h>
+#endif
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
@@ -16,6 +24,15 @@ extern char **environ;
 #include "log.h"
 
 #define MAX_OUTPUT (48 * 1024)
+#ifndef PLATFORM_NAME
+#ifdef _WIN32
+#define PLATFORM_NAME "win32"
+#elif defined(__APPLE__)
+#define PLATFORM_NAME "darwin"
+#else
+#define PLATFORM_NAME "linux"
+#endif
+#endif
 #define GROW_AFTER_TICKS 5
 #define SCRATCH_BYTES (256 * 1024)
 #define RESPONSE_BYTES (128 * 1024)
@@ -104,6 +121,15 @@ struct proto {
   arena_t scratch; /* bodies and parsed answers of the protocol itself */
   slot_t *slots;
   int slot_count;
+
+  /* session → chosen working directory, kept in <home>/c-dshnc.sessions */
+  struct session_entry { char name[128]; char dir[1024]; } sessions[64];
+  int session_count;
+  /* the ids the server assigned to our APIs: a command names the api by number */
+  long api_ids[16];
+  char api_names[16][32];
+  int api_count;
+  time_t started;
 
   int draining;        /* no new commands: wait for the running ones */
   int drain_done;
@@ -260,15 +286,72 @@ static void send_state(proto_t *p) {
   if (n > 0) curlu_ws_send(p->ws, frame, (size_t)n);
 }
 
-static void shell_api_json(jbuf_t *b) {
-  jb_puts(b,
-    "[{\"name\":\"shell\",\"version\":\"c-dshnc-" CDSHNC_VERSION "\","
-    "\"description\":\"run a shell command\",\"methods\":[{"
+static void announce_apis_json(jbuf_t *b) {
+  const char *ver = "c-dshnc-" CDSHNC_VERSION;
+  jb_puts(b, "[");
+  /* shell */
+  jb_puts(b, "{\"name\":\"shell\",\"version\":\"");
+  jb_puts(b, ver);
+  jb_puts(b, "\",\"description\":\"run a shell command\",\"methods\":[{"
     "\"method\":\"exec\",\"description\":\"run a command in a shell\","
     "\"args\":{\"type\":\"object\",\"properties\":{"
     "\"command\":{\"type\":\"string\"},\"cwd\":{\"type\":\"string\"},"
     "\"timeout\":{\"type\":\"number\"},\"stdin\":{\"type\":\"string\"}},"
-    "\"required\":[\"command\"],\"additionalProperties\":false}}]}]");
+    "\"required\":[\"command\"],\"additionalProperties\":false}}]},");
+  /* session */
+  jb_puts(b, "{\"name\":\"session\",\"version\":\"");
+  jb_puts(b, ver);
+  jb_puts(b, "\",\"description\":\"session working directory\",\"methods\":["
+    "{\"method\":\"chdir\",\"description\":\"switch the session directory\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"mkdir\",\"description\":\"create a directory\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"mode\":{\"type\":\"string\"}},\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"cwd\",\"description\":\"current session directory\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\"}},"
+    "\"additionalProperties\":false}},"
+    "{\"method\":\"id\",\"description\":\"session id\","
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},"
+    "{\"method\":\"version\",\"description\":\"client version\","
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}},"
+    "{\"method\":\"ping\",\"description\":\"node liveness\","
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]},");
+  /* files */
+  jb_puts(b, "{\"name\":\"files\",\"version\":\"");
+  jb_puts(b, ver);
+  jb_puts(b, "\",\"description\":\"read and write files inside the allowed roots\",\"methods\":["
+    "{\"method\":\"read\",\"description\":\"read a file\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"offset\":{\"type\":\"number\"},\"limit\":{\"type\":\"number\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"write\",\"description\":\"write a file atomically\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"content\":{\"type\":\"string\"},\"ifVersion\":{\"type\":\"string\"},"
+    "\"createDirs\":{\"type\":\"boolean\"}},"
+    "\"required\":[\"path\",\"content\"],\"additionalProperties\":false}},"
+    "{\"method\":\"edit\",\"description\":\"replace text in a file\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"},"
+    "\"replaceAll\":{\"type\":\"boolean\"},\"ifVersion\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\",\"old\",\"new\"],\"additionalProperties\":false}},"
+    "{\"method\":\"list\",\"description\":\"list a directory\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"stat\",\"description\":\"file status\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"mkdir\",\"description\":\"create a directory\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}}]}]");
+}
+
+static void announce_apply_rules_json(jbuf_t *b) {
+  jb_puts(b,
+    "[{\"api\":\"session\",\"method\":\"chdir\",\"rule\":\"flushAround\"},"
+    "{\"api\":\"session\",\"method\":\"ping\",\"rule\":\"timing\","
+    "\"rulesOpts\":{\"retNames\":{\"durationMs\":\"durationMs\",\"clockSkewMs\":\"clockSkewMs\"}}}]");
 }
 
 static void on_announce_response(curlu_req_t *req, long status, const char *body, size_t len,
@@ -301,6 +384,19 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
     }
     const jval_t *node = json_obj_get(root, "node");
     if (node && node->type == J_NUM) p->app->node_id = (long)node->num;
+    p->api_count = 0;
+    const jval_t *apis = json_obj_get(root, "apis");
+    if (apis && apis->type == J_ARR) {
+      for (size_t i = 0; i < apis->count && p->api_count < 16; i++) {
+        const jval_t *item = apis->items[i];
+        const jval_t *aid = json_obj_get(item, "id");
+        const char *aname = json_str(json_obj_get(item, "name"), NULL);
+        if (!aid || aid->type != J_NUM || !aname) continue;
+        p->api_ids[p->api_count] = (long)aid->num;
+        snprintf(p->api_names[p->api_count], sizeof(p->api_names[0]), "%s", aname);
+        p->api_count++;
+      }
+    }
     const jval_t *warnings = json_obj_get(root, "warnings");
     if (warnings && warnings->type == J_ARR) {
       for (size_t i = 0; i < warnings->count; i++) {
@@ -361,7 +457,9 @@ static void do_announce(proto_t *p) {
   else jb_puts(&b, "null");
   jb_printf(&b, ",\"client_epoch\":%ld", p->app->client_epoch);
   jb_puts(&b, ",\"apis\":");
-  shell_api_json(&b);
+  announce_apis_json(&b);
+  jb_puts(&b, ",\"applyRules\":");
+  announce_apply_rules_json(&b);
   jb_puts(&b, ",\"workdir\":");
   if (p->app->cfg.workdir[0]) jb_json_str(&b, p->app->cfg.workdir);
   else jb_puts(&b, "null");
@@ -719,6 +817,25 @@ static void slot_report(slot_t *s) {
     return;
   }
   if (!s->result_body) slot_build_result(s);
+  /* every result carries the node clock: the timing rule computes the skew from it */
+  {
+    const char *rb = s->result_body;
+    size_t n = rb ? strlen(rb) : 0;
+    if (n >= 2 && rb[n - 1] == '}') {
+      struct timeval tv;
+      gettimeofday(&tv, NULL);
+      long long now_ms = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+      jbuf_t with_now;
+      jb_init_arena(&with_now, &s->arena, n + 64);
+      if (!with_now.oom) {
+        jb_puts(&with_now, rb);
+        with_now.len--;
+        with_now.data[with_now.len] = '\0';
+        jb_printf(&with_now, ",\"now\":%lld}", now_ms);
+        if (!with_now.oom) s->result_body = with_now.data;
+      }
+    }
+  }
   char url[1024];
   char path[128];
   snprintf(path, sizeof(path), "/v1/commands/%ld/result", s->seq);
@@ -1191,6 +1308,735 @@ static void slot_answer_static(slot_t *s, const char *body) {
   slot_report(s);
 }
 
+/* ── API answers and paths ───────────────────────────────────────────── */
+
+static void slot_answer_arena(slot_t *s, char *body) {
+  s->result_body = body;
+  s->proc_exited = 1;
+  s->out_closed = 1;
+  s->err_closed = 1;
+  s->done = 1;
+  s->state = SLOT_REPORTING;
+  slot_report(s);
+}
+
+static void api_fail(slot_t *s, const char *code, const char *message) {
+  jbuf_t b;
+  jb_init_arena(&b, &s->arena, 256);
+  jb_puts(&b, "{\"ok\":false,\"code\":");
+  jb_json_str(&b, code);
+  jb_puts(&b, ",\"message\":");
+  jb_json_str(&b, message);
+  jb_puts(&b, "}");
+  if (b.oom) {
+    static const char m[] = "{\"ok\":false,\"code\":\"internal\",\"message\":\"out of memory\"}";
+    slot_answer_static(s, m);
+  } else {
+    slot_answer_arena(s, b.data);
+  }
+}
+
+static void api_text_with_code(slot_t *s, const char *payload_json, const char *code, const char *message) {
+  jbuf_t b;
+  jb_init_arena(&b, &s->arena, 256 + strlen(payload_json));
+  if (b.oom) {
+    api_fail(s, "internal", "out of memory");
+    return;
+  }
+  jb_puts(&b, "{\"ok\":true");
+  if (code) {
+    jb_puts(&b, ",\"code\":");
+    jb_json_str(&b, code);
+  }
+  if (message) {
+    jb_puts(&b, ",\"message\":");
+    jb_json_str(&b, message);
+  }
+  jb_puts(&b, ",\"results\":[{\"type\":\"text\",\"text\":");
+  jb_json_str(&b, payload_json);
+  jb_puts(&b, "}]}");
+  slot_answer_arena(s, b.data);
+}
+
+static void api_text(slot_t *s, const char *payload_json) {
+  api_text_with_code(s, payload_json, NULL, NULL);
+}
+
+static const char *api_name_for(proto_t *p, const jval_t *cmd) {
+  const jval_t *api = json_obj_get(cmd, "api");
+  if (!api || api->type != J_NUM) return NULL;
+  long id = (long)api->num;
+  for (int i = 0; i < p->api_count; i++) {
+    if (p->api_ids[i] == id) return p->api_names[i];
+  }
+  return NULL;
+}
+
+/* The allowed roots: explicit `roots`, else `workdir`, else nothing (for files)
+   or "/" (for sessions). Canonicalized, as the JS client does. */
+static int canonical_path(const char *input, char *out, size_t sz);
+
+static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, int allow_root) {
+  *count = 0;
+  config_t *cfg = &p->app->cfg;
+  if (cfg->root_count > 0) {
+    for (int i = 0; i < cfg->root_count && *count < max; i++) {
+      if (canonical_path(cfg->roots[i], roots[*count], 1024) == 0) (*count)++;
+    }
+    return 1;
+  }
+  if (cfg->workdir[0]) {
+    if (canonical_path(cfg->workdir, roots[0], 1024) == 0) {
+      *count = 1;
+      return 1;
+    }
+    return 0;
+  }
+  if (allow_root) {
+    snprintf(roots[0], 1024, "/");
+    *count = 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int path_inside(const char *path, const char *root) {
+  size_t rl = strlen(root);
+  if (rl == 1 && root[0] == '/') return 1;
+  if (strncmp(path, root, rl) != 0) return 0;
+  return path[rl] == '\0' || path[rl] == '/';
+}
+
+/* realpath for the existing prefix, the rest appended as is */
+static int canonical_path(const char *input, char *out, size_t sz) {
+  char absolute[PATH_MAX];
+  if (input[0] == '/') {
+    snprintf(absolute, sizeof(absolute), "%s", input);
+  } else {
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return -1;
+    snprintf(absolute, sizeof(absolute), "%s/%s", cwd, input);
+  }
+  char resolved[PATH_MAX];
+  if (realpath(absolute, resolved)) {
+    snprintf(out, sz, "%s", resolved);
+    return 0;
+  }
+  /* walk up to the nearest existing directory */
+  char tail[PATH_MAX] = "";
+  char cur[PATH_MAX];
+  snprintf(cur, sizeof(cur), "%s", absolute);
+  for (;;) {
+    char *slash = strrchr(cur, '/');
+    if (!slash || slash == cur) break;
+    size_t tail_len = strlen(tail);
+    char saved[PATH_MAX];
+    snprintf(saved, sizeof(saved), "%s", slash + 1);
+    if (tail_len + strlen(saved) + 2 < sizeof(tail)) {
+      char joined[PATH_MAX];
+      if (tail_len) snprintf(joined, sizeof(joined), "%s/%s", saved, tail);
+      else snprintf(joined, sizeof(joined), "%s", saved);
+      snprintf(tail, sizeof(tail), "%s", joined);
+    }
+    *slash = '\0';
+    if (realpath(cur, resolved)) {
+      if (tail[0]) snprintf(out, sz, "%s/%s", resolved, tail);
+      else snprintf(out, sz, "%s", resolved);
+      return 0;
+    }
+  }
+  snprintf(out, sz, "%s", absolute);
+  return 0;
+}
+
+static int assert_allowed(proto_t *p, const char *canonical, int allow_root, char *err, size_t errsz) {
+  char roots[16][1024];
+  int count = 0;
+  if (!collect_roots(p, roots, 16, &count, allow_root) || count == 0) {
+    snprintf(err, errsz, "no roots configured: set roots or workdir in the node config");
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    if (path_inside(canonical, roots[i])) return 0;
+  }
+  snprintf(err, errsz, "%s is outside the allowed roots", canonical);
+  return -1;
+}
+
+static int safe_session_name(const char *session, char *out, size_t sz) {
+  if (!session || !*session) return -1;
+  size_t n = 0;
+  for (const char *s = session; *s && n + 1 < sz && n < 120; s++) {
+    char c = *s;
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+             c == '.' || c == '_' || c == '-';
+    out[n++] = ok ? c : '_';
+  }
+  out[n] = '\0';
+  if (!n || strcmp(out, ".") == 0 || strcmp(out, "..") == 0) return -1;
+  return 0;
+}
+
+static void sessions_save(proto_t *p) {
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/c-dshnc.sessions", p->app->cfg.home);
+  char tmp[1240];
+  snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  for (int i = 0; i < p->session_count; i++) {
+    fprintf(f, "%s\t%s\n", p->sessions[i].name, p->sessions[i].dir);
+  }
+  fclose(f);
+  rename(tmp, path);
+}
+
+static void sessions_load(proto_t *p) {
+  char path[1200];
+  snprintf(path, sizeof(path), "%s/c-dshnc.sessions", p->app->cfg.home);
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  char line[1400];
+  while (fgets(line, sizeof(line), f) && p->session_count < 64) {
+    char *tab = strchr(line, '\t');
+    if (!tab) continue;
+    *tab = '\0';
+    char *nl = strchr(tab + 1, '\n');
+    if (nl) *nl = '\0';
+    snprintf(p->sessions[p->session_count].name, 128, "%s", line);
+    snprintf(p->sessions[p->session_count].dir, 1024, "%s", tab + 1);
+    p->session_count++;
+  }
+  fclose(f);
+}
+
+static int session_dir(proto_t *p, const char *session, int create, char *out, size_t sz,
+                       char *err, size_t errsz) {
+  char safe[128];
+  if (safe_session_name(session, safe, sizeof(safe)) != 0) {
+    snprintf(err, errsz, "bad session id");
+    return -1;
+  }
+  for (int i = 0; i < p->session_count; i++) {
+    if (strcmp(p->sessions[i].name, safe) == 0) {
+      struct stat st;
+      if (stat(p->sessions[i].dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+        snprintf(out, sz, "%s", p->sessions[i].dir);
+        return 0;
+      }
+      break;
+    }
+  }
+  if (!p->app->cfg.workdir[0]) {
+    snprintf(err, errsz, "workdir is not set");
+    return -1;
+  }
+  char base[PATH_MAX];
+  if (canonical_path(p->app->cfg.workdir, base, sizeof(base)) != 0) {
+    snprintf(err, errsz, "cannot resolve workdir");
+    return -1;
+  }
+  snprintf(out, sz, "%s/%s", base, safe);
+  if (assert_allowed(p, out, 1, err, errsz) != 0) return -1;
+  if (create) {
+    char parent[PATH_MAX];
+    snprintf(parent, sizeof(parent), "%s", out);
+    for (char *q = parent + 1; *q; q++) {
+      if (*q == '/') {
+        *q = '\0';
+        mkdir(parent, 0755);
+        *q = '/';
+      }
+    }
+    mkdir(out, 0755);
+  }
+  return 0;
+}
+
+static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
+  const char *method = json_str(json_obj_get(cmd, "method"), "");
+  const jval_t *args = json_obj_get(cmd, "args");
+  const char *session = json_str(json_obj_get(cmd, "session"), NULL);
+  if (strcmp(method, "id") == 0) {
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 256);
+    jb_puts(&t, "{\"session\":");
+    if (session && *session) jb_json_str(&t, session); else jb_puts(&t, "null");
+    jb_printf(&t, ",\"node\":%ld}", p->app->node_id);
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+  if (strcmp(method, "version") == 0) {
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 256);
+    jb_puts(&t, "{\"version\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"" PLATFORM_NAME "\"}");
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+  if (strcmp(method, "ping") == 0) {
+    long up = (long)(time(NULL) - p->started);
+    if (up < 0) up = 0;
+    char t[256];
+    snprintf(t, sizeof(t), "{\"upSeconds\":%ld,\"platform\":\"" PLATFORM_NAME "\",\"version\":\"c-dshnc-" CDSHNC_VERSION "\"}", up);
+    api_text(s, t);
+    return;
+  }
+  if (!session || !*session) session = json_str(json_obj_get(args, "session"), NULL);
+  if (strcmp(method, "cwd") == 0) {
+    if (!session || !*session) {
+      api_fail(s, "bad_session", "no session id in the command");
+      return;
+    }
+    char dir[PATH_MAX], err[512] = "";
+    if (session_dir(p, session, 1, dir, sizeof(dir), err, sizeof(err)) != 0) {
+      api_fail(s, "workdir_invalid", err);
+      return;
+    }
+    api_text_with_code(s, dir, "cwd", dir);
+    return;
+  }
+  if (strcmp(method, "chdir") == 0) {
+    const char *path = json_str(json_obj_get(args, "path"), NULL);
+    if (!path || !*path) {
+      api_fail(s, "bad_args", "path is required");
+      return;
+    }
+    char target[PATH_MAX], err[512] = "";
+    if (canonical_path(path, target, sizeof(target)) != 0) {
+      api_fail(s, "workdir_invalid", "cannot resolve the path");
+      return;
+    }
+    if (assert_allowed(p, target, 1, err, sizeof(err)) != 0) {
+      api_fail(s, "workdir_denied", err);
+      return;
+    }
+    struct stat st;
+    if (stat(target, &st) != 0) {
+      api_fail(s, "workdir_not_found", "directory does not exist");
+      return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      api_fail(s, "workdir_invalid", "path is not a directory");
+      return;
+    }
+    if (!session || !*session) {
+      api_fail(s, "bad_session", "no session id in the command");
+      return;
+    }
+    char safe[128];
+    if (safe_session_name(session, safe, sizeof(safe)) != 0) {
+      api_fail(s, "bad_session", "bad session id");
+      return;
+    }
+    int found = 0;
+    for (int i = 0; i < p->session_count; i++) {
+      if (strcmp(p->sessions[i].name, safe) == 0) {
+        snprintf(p->sessions[i].dir, 1024, "%s", target);
+        found = 1;
+        break;
+      }
+    }
+    if (!found && p->session_count < 64) {
+      snprintf(p->sessions[p->session_count].name, 128, "%s", safe);
+      snprintf(p->sessions[p->session_count].dir, 1024, "%s", target);
+      p->session_count++;
+    }
+    sessions_save(p);
+    api_text_with_code(s, target, "chdir", target);
+    return;
+  }
+  if (strcmp(method, "mkdir") == 0) {
+    const char *path = json_str(json_obj_get(args, "path"), NULL);
+    if (!path || !*path) {
+      api_fail(s, "bad_args", "path is required");
+      return;
+    }
+    char target[PATH_MAX], err[512] = "";
+    if (canonical_path(path, target, sizeof(target)) != 0) {
+      api_fail(s, "workdir_invalid", "cannot resolve the path");
+      return;
+    }
+    if (assert_allowed(p, target, 1, err, sizeof(err)) != 0) {
+      api_fail(s, "workdir_denied", err);
+      return;
+    }
+    struct stat st;
+    int existed = stat(target, &st) == 0;
+    if (existed && !S_ISDIR(st.st_mode)) {
+      api_fail(s, "workdir_invalid", "exists and is not a directory");
+      return;
+    }
+    if (!existed) {
+      char parent[PATH_MAX];
+      snprintf(parent, sizeof(parent), "%s", target);
+      for (char *q = parent + 1; *q; q++) {
+        if (*q == '/') {
+          *q = '\0';
+          mkdir(parent, 0755);
+          *q = '/';
+        }
+      }
+      if (mkdir(target, 0755) != 0 && errno != EEXIST) {
+        api_fail(s, "workdir_invalid", strerror(errno));
+        return;
+      }
+    }
+    const char *mode = json_str(json_obj_get(args, "mode"), NULL);
+    if (mode && *mode) chmod(target, (mode_t)strtol(mode, NULL, 8) & 0777);
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, strlen(target) + 64);
+    jb_puts(&t, "{\"dir\":");
+    jb_json_str(&t, target);
+    jb_printf(&t, ",\"created\":%s}", existed ? "false" : "true");
+    api_text_with_code(s, t.data ? t.data : "{}", "mkdir", target);
+    return;
+  }
+  api_fail(s, "unknown_method", "session: unknown method");
+}
+
+/* ── files ───────────────────────────────────────────────────────────── */
+
+static int file_target(proto_t *p, const char *path, char *out, size_t sz, char *err, size_t errsz) {
+  if (!path || !*path) {
+    snprintf(err, errsz, "path is required");
+    return -1;
+  }
+  if (canonical_path(path, out, sz) != 0) {
+    snprintf(err, errsz, "cannot resolve the path");
+    return -1;
+  }
+  char roots[16][1024];
+  int count = 0;
+  if (!collect_roots(p, roots, 16, &count, 0) || count == 0) {
+    snprintf(err, errsz, "no roots configured: set roots or workdir in the node config");
+    return -1;
+  }
+  for (int i = 0; i < count; i++) {
+    if (path_inside(out, roots[i])) return 0;
+  }
+  snprintf(err, errsz, "%s is outside the allowed roots", out);
+  return -1;
+}
+
+static void file_version(const struct stat *st, char *out, size_t sz) {
+  long long ms = (long long)st->st_mtim.tv_sec * 1000 + st->st_mtim.tv_nsec / 1000000;
+  snprintf(out, sz, "%lld-%lld", (long long)st->st_size, ms);
+}
+
+static void file_mkdirs(const char *path) {
+  char parent[PATH_MAX];
+  snprintf(parent, sizeof(parent), "%s", path);
+  for (char *q = parent + 1; *q; q++) {
+    if (*q == '/') {
+      *q = '\0';
+      mkdir(parent, 0755);
+      *q = '/';
+    }
+  }
+}
+
+static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
+  const char *method = json_str(json_obj_get(cmd, "method"), "");
+  const jval_t *args = json_obj_get(cmd, "args");
+  const char *path = json_str(json_obj_get(args, "path"), NULL);
+  char target[PATH_MAX], err[512] = "";
+  if (file_target(p, path, target, sizeof(target), err, sizeof(err)) != 0) {
+    api_fail(s, "path_denied", err);
+    return;
+  }
+  struct stat st;
+  int exists = stat(target, &st) == 0;
+
+  if (strcmp(method, "read") == 0) {
+    if (!exists) {
+      api_fail(s, "not_found", "no such file");
+      return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      api_fail(s, "bad_args", "this is a directory (use list)");
+      return;
+    }
+    FILE *f = fopen(target, "rb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    long offset = 0, limit = 256 * 1024;
+    const jval_t *ov = json_obj_get(args, "offset");
+    const jval_t *lv = json_obj_get(args, "limit");
+    if (ov && ov->type == J_NUM && ov->num > 0) offset = (long)ov->num;
+    if (lv && lv->type == J_NUM && lv->num > 0) limit = (long)lv->num;
+    if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); api_fail(s, "internal", "seek failed"); return; }
+    size_t size = (size_t)st.st_size;
+    size_t want = (size_t)limit;
+    if ((size_t)offset >= size) want = 0;
+    else if ((size_t)offset + want > size) want = size - (size_t)offset;
+    char *data = arena_alloc(&s->arena, want + 1);
+    if (!data) {
+      fclose(f);
+      api_fail(s, "internal", "arena exhausted");
+      return;
+    }
+    size_t got = want ? fread(data, 1, want, f) : 0;
+    fclose(f);
+    data[got] = '\0';
+    char version[64];
+    file_version(&st, version, sizeof(version));
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":"); jb_json_str(&t, target);
+    jb_puts(&t, ",\"version\":"); jb_json_str(&t, version);
+    jb_printf(&t, ",\"size\":%zu,\"offset\":%ld,\"text\":", size, offset);
+    jb_json_str(&t, data);
+    jb_printf(&t, ",\"truncated\":%s}", (size_t)offset + got < size ? "true" : "false");
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "write") == 0) {
+    const char *content = json_str(json_obj_get(args, "content"), NULL);
+    if (!content) {
+      api_fail(s, "bad_args", "content is required");
+      return;
+    }
+    const char *ifv = json_str(json_obj_get(args, "ifVersion"), NULL);
+    if (ifv && *ifv) {
+      char current[64] = "";
+      if (exists) file_version(&st, current, sizeof(current));
+      if (strcmp(current, ifv) != 0) {
+        api_fail(s, "stale", "file changed: version mismatch");
+        return;
+      }
+    }
+    const jval_t *cd = json_obj_get(args, "createDirs");
+    if (!cd || json_bool(cd, 1) != 0) file_mkdirs(target);
+    mode_t mode = 0600;
+    if (exists) mode = st.st_mode & 0777;
+    char tmp[PATH_MAX + 64];
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld.tmp", target, (long)getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    size_t clen = strlen(content);
+    if (fwrite(content, 1, clen, f) != clen) {
+      fclose(f);
+      unlink(tmp);
+      api_fail(s, "internal", "write failed");
+      return;
+    }
+    fclose(f);
+    chmod(tmp, mode);
+    if (rename(tmp, target) != 0) {
+      unlink(tmp);
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    if (stat(target, &st) != 0) {
+      api_fail(s, "internal", "stat after write failed");
+      return;
+    }
+    char version[64];
+    file_version(&st, version, sizeof(version));
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":"); jb_json_str(&t, target);
+    jb_puts(&t, ",\"version\":"); jb_json_str(&t, version);
+    jb_printf(&t, ",\"bytes\":%zu}", clen);
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "edit") == 0) {
+    if (!exists) {
+      api_fail(s, "not_found", "no such file");
+      return;
+    }
+    const char *old_s = json_str(json_obj_get(args, "old"), NULL);
+    const char *new_s = json_str(json_obj_get(args, "new"), NULL);
+    if (!old_s || !*old_s || !new_s) {
+      api_fail(s, "bad_args", "old and new are required");
+      return;
+    }
+    char version[64];
+    file_version(&st, version, sizeof(version));
+    const char *ifv = json_str(json_obj_get(args, "ifVersion"), NULL);
+    if (ifv && *ifv && strcmp(ifv, version) != 0) {
+      api_fail(s, "stale", "file changed: version mismatch");
+      return;
+    }
+    FILE *f = fopen(target, "rb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    size_t cap = (size_t)st.st_size + 1;
+    char *data = arena_alloc(&s->arena, cap);
+    if (!data) {
+      fclose(f);
+      api_fail(s, "internal", "arena exhausted");
+      return;
+    }
+    size_t len = fread(data, 1, cap - 1, f);
+    fclose(f);
+    data[len] = '\0';
+    int occurrences = 0;
+    for (const char *q = data; (q = strstr(q, old_s)); q += strlen(old_s)) occurrences++;
+    if (!occurrences) {
+      api_fail(s, "not_found", "the string was not found");
+      return;
+    }
+    int replace_all = json_bool(json_obj_get(args, "replaceAll"), 0);
+    if (occurrences > 1 && !replace_all) {
+      api_fail(s, "ambiguous_edit", "the string occurs more than once; be precise or set replaceAll");
+      return;
+    }
+    size_t olen = strlen(old_s), nlen = strlen(new_s);
+    size_t count = replace_all ? (size_t)occurrences : 1;
+    size_t out_cap = len + count * nlen + 1;
+    char *out = arena_alloc(&s->arena, out_cap);
+    if (!out) {
+      api_fail(s, "internal", "arena exhausted");
+      return;
+    }
+    size_t w = 0, pos = 0;
+    size_t done = 0;
+    while (done < count) {
+      const char *hit = strstr(data + pos, old_s);
+      if (!hit) break;
+      size_t before = (size_t)(hit - (data + pos));
+      memcpy(out + w, data + pos, before);
+      w += before;
+      memcpy(out + w, new_s, nlen);
+      w += nlen;
+      pos += before + olen;
+      done++;
+    }
+    memcpy(out + w, data + pos, len - pos);
+    w += len - pos;
+    out[w] = '\0';
+    char tmp[PATH_MAX + 64];
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld.tmp", target, (long)getpid());
+    FILE *wf = fopen(tmp, "wb");
+    if (!wf) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    fwrite(out, 1, w, wf);
+    fclose(wf);
+    chmod(tmp, st.st_mode & 0777);
+    if (rename(tmp, target) != 0) {
+      unlink(tmp);
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    stat(target, &st);
+    file_version(&st, version, sizeof(version));
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":"); jb_json_str(&t, target);
+    jb_puts(&t, ",\"version\":"); jb_json_str(&t, version);
+    jb_printf(&t, ",\"replaced\":%zu}", replace_all ? (size_t)occurrences : 1);
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "list") == 0) {
+    if (!exists) {
+      api_fail(s, "not_found", "no such directory");
+      return;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+      api_fail(s, "bad_args", "this is a file, not a directory");
+      return;
+    }
+    DIR *d = opendir(target);
+    if (!d) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 1024);
+    jb_puts(&t, "{\"path\":");
+    jb_json_str(&t, target);
+    jb_puts(&t, ",\"entries\":[");
+    int first = 1;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+      if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+      char full[PATH_MAX];
+      snprintf(full, sizeof(full), "%s/%s", target, de->d_name);
+      struct stat es;
+      int ok = stat(full, &es) == 0;
+      if (!first) jb_puts(&t, ",");
+      first = 0;
+      jb_puts(&t, "{\"name\":");
+      jb_json_str(&t, de->d_name);
+      jb_puts(&t, ",\"type\":");
+      jb_json_str(&t, ok && S_ISDIR(es.st_mode) ? "dir" : "file");
+      if (ok) {
+        long long ms = (long long)es.st_mtim.tv_sec * 1000 + es.st_mtim.tv_nsec / 1000000;
+        jb_printf(&t, ",\"size\":%lld,\"mtime\":%lld}", (long long)es.st_size, ms);
+      } else {
+        jb_puts(&t, ",\"size\":null,\"mtime\":null}");
+      }
+    }
+    closedir(d);
+    jb_puts(&t, "]}");
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "stat") == 0) {
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":");
+    jb_json_str(&t, target);
+    if (!exists) {
+      jb_puts(&t, ",\"exists\":false}");
+    } else {
+      char version[64];
+      file_version(&st, version, sizeof(version));
+      long long ms = (long long)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
+      jb_printf(&t, ",\"exists\":true,\"type\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"version\":",
+                S_ISDIR(st.st_mode) ? "dir" : "file", (long long)st.st_size, ms);
+      jb_json_str(&t, version);
+      jb_puts(&t, "}");
+    }
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "mkdir") == 0) {
+    const char *name = json_str(json_obj_get(args, "name"), NULL);
+    char dir[PATH_MAX];
+    if (name && *name) snprintf(dir, sizeof(dir), "%s/%s", target, name);
+    else snprintf(dir, sizeof(dir), "%s", target);
+    if (strlen(dir) + strlen(target) > 0) {
+      /* the final path must stay inside the roots too */
+      char canon[PATH_MAX], err2[512] = "";
+      canonical_path(dir, canon, sizeof(canon));
+      if (assert_allowed(p, canon, 0, err2, sizeof(err2)) != 0) {
+        api_fail(s, "path_denied", err2);
+        return;
+      }
+      file_mkdirs(dir);
+      mkdir(dir, 0755);
+      const char *mode = json_str(json_obj_get(args, "mode"), NULL);
+      if (mode && *mode) chmod(dir, (mode_t)strtol(mode, NULL, 8) & 0777);
+      jbuf_t t;
+      jb_init_arena(&t, &s->arena, 512);
+      jb_puts(&t, "{\"path\":"); jb_json_str(&t, canon);
+      jb_puts(&t, ",\"type\":\"dir\",\"created\":true}");
+      api_text(s, t.data ? t.data : "{}");
+      return;
+    }
+  }
+
+  api_fail(s, "unknown_method", "files: unknown method");
+}
+
 static void slot_start_command(slot_t *s, const jval_t *cmd) {
   proto_t *p = s->p;
   arena_reset(&s->arena);
@@ -1279,8 +2125,21 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     slot_answer_static(s, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"control command not supported\"}");
     return;
   }
-  if (strcmp(method, "exec") != 0) {
-    slot_answer_static(s, "{\"ok\":false,\"code\":\"unknown_method\",\"message\":\"only exec is implemented\"}");
+  const char *api_name = api_name_for(p, cmd);
+  if (!api_name) {
+    api_fail(s, "unknown_api", "the command names an api this node does not hold");
+    return;
+  }
+  if (strcmp(api_name, "session") == 0) {
+    handle_session(p, s, cmd);
+    return;
+  }
+  if (strcmp(api_name, "files") == 0) {
+    handle_files(p, s, cmd);
+    return;
+  }
+  if (strcmp(api_name, "shell") != 0 || strcmp(method, "exec") != 0) {
+    api_fail(s, "unknown_method", "unknown method for this api");
     return;
   }
   const jval_t *args = json_obj_get(cmd, "args");
@@ -1296,6 +2155,14 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     return;
   }
   const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
+  char session_cwd[PATH_MAX];
+  if (!cwd) {
+    const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
+    if (sess && *sess) {
+      char derr[512] = "";
+      if (session_dir(p, sess, 1, session_cwd, sizeof(session_cwd), derr, sizeof(derr)) == 0) cwd = session_cwd;
+    }
+  }
   if (!cwd) cwd = p->app->cfg.workdir[0] ? p->app->cfg.workdir : NULL;
   int timeout_s = 0;
   const jval_t *tv = json_obj_get(args, "timeout");
@@ -1625,6 +2492,8 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   p->drain_timer.data = p;
   p->last_seen = now_ms(p);
   *out = p;
+  p->started = time(NULL);
+  sessions_load(p);
   state_load(p);
   if (app->cfg.server[0] && app->cfg.token[0]) {
     do_announce(p);
