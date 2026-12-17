@@ -22,6 +22,7 @@ extern char **environ;
 #include "curl_uv.h"
 #include "json.h"
 #include "log.h"
+#include "sha256.h"
 
 #define MAX_OUTPUT (48 * 1024)
 #ifndef PLATFORM_NAME
@@ -342,6 +343,9 @@ static void announce_apis_json(jbuf_t *b) {
     "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
     "\"required\":[\"path\"],\"additionalProperties\":false}},"
     "{\"method\":\"stat\",\"description\":\"file status\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"sha256\",\"description\":\"SHA-256 of a file\","
     "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
     "\"required\":[\"path\"],\"additionalProperties\":false}},"
     "{\"method\":\"mkdir\",\"description\":\"create a directory\","
@@ -2086,6 +2090,45 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_text(s, t.data ? t.data : "{}");
       return;
     }
+  }
+
+  if (strcmp(method, "sha256") == 0) {
+    if (!exists) {
+      api_fail(s, "not_found", "no such file");
+      return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      api_fail(s, "bad_args", "this is a directory");
+      return;
+    }
+    FILE *f = fopen(target, "rb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    sha256_t ctx;
+    sha256_init(&ctx);
+    unsigned char chunk[64 * 1024];
+    size_t n;
+    unsigned long long total = 0;
+    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+      sha256_update(&ctx, chunk, n);
+      total += n;
+    }
+    fclose(f);
+    unsigned char digest[32];
+    sha256_final(&ctx, digest);
+    char hex[65];
+    sha256_hex(digest, hex);
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":");
+    jb_json_str(&t, target);
+    jb_puts(&t, ",\"sha256\":");
+    jb_json_str(&t, hex);
+    jb_printf(&t, ",\"size\":%llu}", total);
+    api_text(s, t.data ? t.data : "{}");
+    return;
   }
 
   api_fail(s, "unknown_method", "files: unknown method");

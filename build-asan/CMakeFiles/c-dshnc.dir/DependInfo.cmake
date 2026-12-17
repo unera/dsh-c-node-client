@@ -20,6 +20,7 @@ set(CMAKE_DEPENDS_DEPENDENCY_FILES
   "/home/dsh/work/ai/src/c-dshnc/src/optparse_impl.c" "CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o" "gcc" "CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o.d"
   "/home/dsh/work/ai/src/c-dshnc/src/proto.c" "CMakeFiles/c-dshnc.dir/src/proto.c.o" "gcc" "CMakeFiles/c-dshnc.dir/src/proto.c.o.d"
   "/home/dsh/work/ai/src/c-dshnc/src/rpc.c" "CMakeFiles/c-dshnc.dir/src/rpc.c.o" "gcc" "CMakeFiles/c-dshnc.dir/src/rpc.c.o.d"
+  "/home/dsh/work/ai/src/c-dshnc/src/sha256.c" "CMakeFiles/c-dshnc.dir/src/sha256.c.o" "gcc" "CMakeFiles/c-dshnc.dir/src/sha256.c.o.d"
   "" "c-dshnc" "gcc" "CMakeFiles/c-dshnc.dir/link.d"
   )
 

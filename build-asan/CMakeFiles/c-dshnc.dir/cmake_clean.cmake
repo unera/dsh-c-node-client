@@ -24,6 +24,8 @@ file(REMOVE_RECURSE
   "CMakeFiles/c-dshnc.dir/src/proto.c.o.d"
   "CMakeFiles/c-dshnc.dir/src/rpc.c.o"
   "CMakeFiles/c-dshnc.dir/src/rpc.c.o.d"
+  "CMakeFiles/c-dshnc.dir/src/sha256.c.o"
+  "CMakeFiles/c-dshnc.dir/src/sha256.c.o.d"
   "c-dshnc"
   "c-dshnc.pdb"
 )

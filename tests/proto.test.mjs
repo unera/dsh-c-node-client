@@ -7,6 +7,7 @@ import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -1124,4 +1125,15 @@ test('files: write, read, edit, list, stat and path denial', async (t) => {
   const denied = await call(311, 'read', { path: '/etc/hostname' })
   assert.strictEqual(denied.ok, false)
   assert.strictEqual(denied.code, 'path_denied')
+
+  // sha256 of the file matches node's crypto, including the utf-8 и конец строки
+  const sha = await call(312, 'sha256', { path: file })
+  const shaj = JSON.parse(sha.results[0].text)
+  assert.strictEqual(shaj.sha256, createHash('sha256').update('пока\n').digest('hex'))
+  assert.strictEqual(shaj.size, Buffer.byteLength('пока\n'))
+  const empty = join(dir, 'empty.bin')
+  await call(313, 'write', { path: empty, content: '' })
+  const shaEmpty = await call(314, 'sha256', { path: empty })
+  assert.strictEqual(JSON.parse(shaEmpty.results[0].text).sha256,
+    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
 })

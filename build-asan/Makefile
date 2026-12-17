@@ -472,6 +472,30 @@ src/rpc.c.s:
 	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/rpc.c.s
 .PHONY : src/rpc.c.s
 
+src/sha256.o: src/sha256.c.o
+.PHONY : src/sha256.o
+
+# target to build an object file
+src/sha256.c.o:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/sha256.c.o
+.PHONY : src/sha256.c.o
+
+src/sha256.i: src/sha256.c.i
+.PHONY : src/sha256.i
+
+# target to preprocess a source file
+src/sha256.c.i:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/sha256.c.i
+.PHONY : src/sha256.c.i
+
+src/sha256.s: src/sha256.c.s
+.PHONY : src/sha256.s
+
+# target to generate assembly for a file
+src/sha256.c.s:
+	$(MAKE) $(MAKESILENT) -f CMakeFiles/c-dshnc.dir/build.make CMakeFiles/c-dshnc.dir/src/sha256.c.s
+.PHONY : src/sha256.c.s
+
 # Help Target
 help:
 	@echo "The following are some of the valid targets for this Makefile:"
@@ -522,6 +546,9 @@ help:
 	@echo "... src/rpc.o"
 	@echo "... src/rpc.i"
 	@echo "... src/rpc.s"
+	@echo "... src/sha256.o"
+	@echo "... src/sha256.i"
+	@echo "... src/sha256.s"
 .PHONY : help
 
 

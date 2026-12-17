@@ -163,4 +163,5 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o: \
  /usr/include/x86_64-linux-gnu/curl/websockets.h \
  /usr/include/x86_64-linux-gnu/curl/mprintf.h \
  /usr/include/x86_64-linux-gnu/curl/typecheck-gcc.h \
- /home/dsh/work/ai/src/c-dshnc/src/log.h
+ /home/dsh/work/ai/src/c-dshnc/src/log.h \
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.h
