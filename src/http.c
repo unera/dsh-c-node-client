@@ -8,6 +8,7 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #include <unistd.h>
+#include "mem.h"
 #endif
 
 #define MAX_REQUEST (4 * 1024 * 1024)
@@ -49,6 +50,8 @@ static void conn_free(conn_t *c) {
 
 static void on_conn_close(uv_handle_t *handle) {
   conn_t *c = handle->data;
+  /* the stream handle is allocated per connection, next to conn_t */
+  free(handle);
   conn_free(c);
 }
 

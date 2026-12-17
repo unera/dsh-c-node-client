@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "mem.h"
 
 static log_level_t g_level = LOG_INFO;
 static log_sink_t g_sink = NULL;

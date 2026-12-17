@@ -11,6 +11,7 @@
 #endif
 
 #include <yaml.h>
+#include "mem.h"
 
 static void copy_str(char *dst, size_t sz, const char *src) {
   if (!sz) return;

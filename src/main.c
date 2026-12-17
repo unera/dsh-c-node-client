@@ -12,6 +12,7 @@
 #include "log.h"
 #include "proto.h"
 #include "optparse.h"
+#include "mem.h"
 
 static void on_signal(uv_signal_t *handle, int signum) {
   (void)signum;
@@ -165,7 +166,9 @@ int main(int argc, char **argv) {
   uv_close((uv_handle_t *)&sigint, NULL);
   uv_close((uv_handle_t *)&sigterm, NULL);
   uv_run(&loop, UV_RUN_DEFAULT);
-  uv_loop_close(&loop);
+  if (proto) proto_final_free(proto);
+  uv_run(&loop, UV_RUN_DEFAULT);
   free(srv);
+  uv_loop_close(&loop);
   return 0;
 }

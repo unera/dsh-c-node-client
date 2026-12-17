@@ -10,6 +10,7 @@
 #define cdshnc_getpid _getpid
 #else
 #include <unistd.h>
+#include "mem.h"
 #define cdshnc_getpid getpid
 #endif
 
@@ -72,6 +73,10 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_json_str(out, app->cfg.base);
   jb_puts(out, ",\"approver\":");
   jb_json_str(out, app->cfg.approver);
+  mem_stats_t ms;
+  mem_get_stats(&ms);
+  jb_printf(out, ",\"mem\":{\"blocks\":%zu,\"bytes\":%zu,\"peakBytes\":%zu,\"allocs\":%llu,\"frees\":%llu}",
+            ms.blocks, ms.bytes, ms.peak_bytes, ms.allocs, ms.frees);
   jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
   jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
   if (app->epoch_known) jb_printf(out, ",\"epoch\":%ld", app->epoch);
@@ -177,9 +182,22 @@ static int m_test_set_state(app_t *app, const jval_t *params, jbuf_t *out, char 
   return 0;
 }
 
+static int m_test_memdump(app_t *app, const jval_t *params, jbuf_t *out, char *err, size_t errsz) {
+  (void)app;
+  (void)params;
+  (void)err;
+  (void)errsz;
+  char buf[256 * 1024];
+  size_t n = mem_dump(buf, sizeof(buf));
+  if (n < sizeof(buf) - 1) jb_puts(out, buf);
+  else jb_puts(out, "[]");
+  return 0;
+}
+
 void rpc_register_test_methods(void) {
   rpc_register("test.echo", "echo a value back (test API)", m_test_echo);
   rpc_register("test.setstate", "set protocol state for a test (test API)", m_test_set_state);
+  rpc_register("test.memdump", "list the live allocations (test API)", m_test_memdump);
 }
 
 

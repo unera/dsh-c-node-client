@@ -30,13 +30,18 @@ a `state` frame), never recomputed by the client.
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
-Not yet: the sandbox (any command with a mode other than `full` is refused with
-`sandbox_unavailable`), the other plugins (files, job, session, approvals),
-file transfer, and the local GUI itself.
+Not yet: parallel commands (`maxConcurrent` is read but the loop runs one
+command at a time), the sandbox (any command with a mode other than `full` is
+refused with `sandbox_unavailable`), the other plugins (files, job, session,
+approvals), file transfer, and the local GUI itself.
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer
-`unknown_method` and are hidden from `rpc.list`.
+`unknown_method` and are hidden from `rpc.list`: `test.echo`, `test.setstate`,
+`test.memdump`.
+
+`/api/status` carries a `mem` block — live blocks and bytes of the client's own
+allocations, their peak, allocation and free counters (`src/mem.c`).
 
 The remote protocol loop is next.
 

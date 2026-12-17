@@ -8,6 +8,7 @@
 #include "curl_uv.h"
 #include "json.h"
 #include "log.h"
+#include "mem.h"
 
 #define CMD_LIMIT 1
 #define MAX_OUTPUT (48 * 1024)
@@ -506,13 +507,20 @@ static void build_result(exec_ctx_t *x) {
   x->result_body = b.data;
 }
 
-static void exec_cleanup(exec_ctx_t *x) {
-  if (x->timer_started) uv_timer_stop(&x->timer);
-  uv_close((uv_handle_t *)&x->timer, NULL);
+static void on_exec_final_close(uv_handle_t *h) {
+  exec_ctx_t *x = h->data;
   jb_free(&x->out);
   jb_free(&x->err);
   free(x->result_body);
   free(x);
+}
+
+/* The context dies with its timer: every other handle (the child, its pipes)
+   was closed before this, so nothing touches x after the free. */
+static void exec_cleanup(exec_ctx_t *x) {
+  if (x->timer_started) uv_timer_stop(&x->timer);
+  x->timer_started = 0;
+  uv_close((uv_handle_t *)&x->timer, on_exec_final_close);
 }
 
 static void try_finish_exec(exec_ctx_t *x) {
@@ -916,6 +924,12 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
     log_warn("no server or node token in the config: the remote loop stays idle");
   }
   return 0;
+}
+
+void proto_final_free(proto_t *p) {
+  if (!p) return;
+  curlu_close(p->net);
+  free(p);
 }
 
 void proto_stop(proto_t *p) {

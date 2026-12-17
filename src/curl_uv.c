@@ -6,6 +6,7 @@
 
 #include "json.h"
 #include "app.h"
+#include "mem.h"
 
 #define MAGIC 0x5c0ffee
 
@@ -42,7 +43,19 @@ static struct sockctx *find_sock(struct curlu *c, curl_socket_t fd) {
 
 static void on_poll_close(uv_handle_t *h) {
   struct sockctx *s = h->data;
-  if (s) s->used = 0;
+  if (!s) return;
+  struct curlu *c = s->c;
+  if (c) {
+    struct sockctx **pp = &c->socks;
+    while (*pp) {
+      if (*pp == s) {
+        *pp = s->next;
+        break;
+      }
+      pp = &(*pp)->next;
+    }
+  }
+  free(s);
 }
 
 static void sock_poll_cb(uv_poll_t *poll, int status, int events) {
@@ -157,12 +170,24 @@ static int write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   return (int)n;
 }
 
+static void xfer_release(xfer_t *x) {
+  if (x->easy) {
+    curl_multi_remove_handle(x->c->multi, x->easy);
+    curl_easy_cleanup(x->easy);
+    x->easy = NULL;
+  }
+  curl_slist_free_all(x->headers);
+  x->headers = NULL;
+  jb_free(&x->body);
+  free(x->postbody);
+  x->postbody = NULL;
+  x->magic = 0;
+  free(x);
+}
+
 static void finish_http(xfer_t *x, CURLcode rc) {
   if (x->done) return;
   x->done = 1;
-  if (x->easy) {
-    curl_multi_remove_handle(x->c->multi, x->easy);
-  }
   const char *error = NULL;
   if (rc != CURLE_OK) {
     if (!x->error[0]) snprintf(x->error, sizeof(x->error), "%s", curl_easy_strerror(rc));
@@ -175,6 +200,7 @@ static void finish_http(xfer_t *x, CURLcode rc) {
   if (x->cb) {
     x->cb((curlu_req_t *)x, error ? 0 : x->status, x->body.data ? x->body.data : "", x->body.len, error, x->ud);
   }
+  xfer_release(x);
 }
 
 curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const char *token,
@@ -242,6 +268,7 @@ curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const c
   if (curl_multi_add_handle(c->multi, x->easy) != CURLM_OK) {
     curl_easy_cleanup(x->easy);
     curl_slist_free_all(x->headers);
+    free(x->postbody);
     free(x);
     return NULL;
   }
@@ -249,20 +276,14 @@ curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const c
   return (curlu_req_t *)x;
 }
 
+/* Cancel a request that has not completed yet. A finished request is freed by
+   the transport itself right after its callback returns. */
 void curlu_req_free(curlu_req_t *req) {
   if (!req) return;
   xfer_t *x = (xfer_t *)req;
-  if (x->magic != MAGIC || x->kind != 1) return;
-  if (x->easy) {
-    curl_multi_remove_handle(x->c->multi, x->easy);
-    curl_easy_cleanup(x->easy);
-    x->easy = NULL;
-  }
-  curl_slist_free_all(x->headers);
-  jb_free(&x->body);
-  free(x->postbody);
-  x->magic = 0;
-  free(x);
+  if (x->magic != MAGIC || x->kind != 1 || x->done) return;
+  x->done = 1;
+  xfer_release(x);
 }
 
 /* ── WebSocket ───────────────────────────────────────────────────────── */
@@ -598,11 +619,15 @@ void curlu_close(curlu_t *c) {
   if (!c) return;
   uv_timer_stop(&c->timer);
   uv_close((uv_handle_t *)&c->timer, NULL);
-  for (struct sockctx *s = c->socks; s; s = s->next) {
-    if (!s->used) continue;
-    uv_poll_stop(&s->poll);
-    uv_close((uv_handle_t *)&s->poll, on_poll_close);
-    s->used = 0;
+  struct sockctx *s = c->socks;
+  while (s) {
+    struct sockctx *next = s->next;
+    if (s->used) {
+      uv_poll_stop(&s->poll);
+      uv_close((uv_handle_t *)&s->poll, on_poll_close);
+      s->used = 0;
+    }
+    s = next;
   }
   curl_multi_cleanup(c->multi);
   c->multi = NULL;

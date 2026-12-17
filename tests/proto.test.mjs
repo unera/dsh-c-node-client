@@ -372,3 +372,30 @@ test('ping is answered with pong and a missed pong reconnects the socket', async
   await waitFor(() => fake.frames.filter((f) => f.t === 'ping').length > pingsBefore, 'second ping', 5000)
   await waitFor(() => fake.connections >= 2, 'reconnect after missed pong', 8000)
 })
+
+test('own memory does not grow over repeated exchanges', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const cycles = async (n) => {
+    for (let i = 0; i < n; i++) {
+      const fetches = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+      fake.pushState()
+      await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length > fetches, `fetch ${i}`)
+    }
+    await sleep(100)
+    return (await status(home.sock)).mem
+  }
+
+  // the first round pays for one-time growth (buffers reaching their size), the
+  // second one must not move at all
+  await cycles(10)
+  const steady = await cycles(25)
+  const after = await cycles(25)
+  assert.strictEqual(after.blocks, steady.blocks, `blocks grew: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
+  assert.strictEqual(after.bytes, steady.bytes, `bytes grew: ${JSON.stringify(steady)} → ${JSON.stringify(after)}`)
+})
