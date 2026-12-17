@@ -127,6 +127,200 @@ CMakeFiles/c-dshnc.dir/src/config.c.o: /home/dsh/work/ai/src/c-dshnc/src/config.
   /usr/lib/gcc/x86_64-linux-gnu/14/include/stdarg.h \
   /usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h
 
+CMakeFiles/c-dshnc.dir/src/connect.c.o: /home/dsh/work/ai/src/c-dshnc/src/connect.c \
+  /home/dsh/work/ai/src/c-dshnc/src/app.h \
+  /home/dsh/work/ai/src/c-dshnc/src/arena.h \
+  /home/dsh/work/ai/src/c-dshnc/src/config.h \
+  /home/dsh/work/ai/src/c-dshnc/src/connect.h \
+  /home/dsh/work/ai/src/c-dshnc/src/curl_uv.h \
+  /home/dsh/work/ai/src/c-dshnc/src/json.h \
+  /home/dsh/work/ai/src/c-dshnc/src/log.h \
+  /home/dsh/work/ai/src/c-dshnc/src/mem.h \
+  /usr/include/alloca.h \
+  /usr/include/arpa/inet.h \
+  /usr/include/asm-generic/bitsperlong.h \
+  /usr/include/asm-generic/errno-base.h \
+  /usr/include/asm-generic/errno.h \
+  /usr/include/asm-generic/param.h \
+  /usr/include/asm-generic/posix_types.h \
+  /usr/include/asm-generic/socket.h \
+  /usr/include/asm-generic/sockios.h \
+  /usr/include/ctype.h \
+  /usr/include/dirent.h \
+  /usr/include/endian.h \
+  /usr/include/errno.h \
+  /usr/include/fcntl.h \
+  /usr/include/features-time64.h \
+  /usr/include/features.h \
+  /usr/include/limits.h \
+  /usr/include/linux/errno.h \
+  /usr/include/linux/limits.h \
+  /usr/include/linux/param.h \
+  /usr/include/linux/posix_types.h \
+  /usr/include/linux/stddef.h \
+  /usr/include/netdb.h \
+  /usr/include/netinet/in.h \
+  /usr/include/netinet/tcp.h \
+  /usr/include/pthread.h \
+  /usr/include/pwd.h \
+  /usr/include/rpc/netdb.h \
+  /usr/include/sched.h \
+  /usr/include/semaphore.h \
+  /usr/include/signal.h \
+  /usr/include/stdc-predef.h \
+  /usr/include/stdint.h \
+  /usr/include/stdio.h \
+  /usr/include/stdlib.h \
+  /usr/include/string.h \
+  /usr/include/strings.h \
+  /usr/include/termios.h \
+  /usr/include/time.h \
+  /usr/include/uv.h \
+  /usr/include/uv/errno.h \
+  /usr/include/uv/linux.h \
+  /usr/include/uv/threadpool.h \
+  /usr/include/uv/unix.h \
+  /usr/include/uv/version.h \
+  /usr/include/x86_64-linux-gnu/bits/atomic_wide_counter.h \
+  /usr/include/x86_64-linux-gnu/bits/byteswap.h \
+  /usr/include/x86_64-linux-gnu/bits/cloexec.h \
+  /usr/include/x86_64-linux-gnu/bits/cpu-set.h \
+  /usr/include/x86_64-linux-gnu/bits/dirent.h \
+  /usr/include/x86_64-linux-gnu/bits/dirent_ext.h \
+  /usr/include/x86_64-linux-gnu/bits/endian.h \
+  /usr/include/x86_64-linux-gnu/bits/endianness.h \
+  /usr/include/x86_64-linux-gnu/bits/errno.h \
+  /usr/include/x86_64-linux-gnu/bits/fcntl-linux.h \
+  /usr/include/x86_64-linux-gnu/bits/fcntl.h \
+  /usr/include/x86_64-linux-gnu/bits/floatn-common.h \
+  /usr/include/x86_64-linux-gnu/bits/floatn.h \
+  /usr/include/x86_64-linux-gnu/bits/in.h \
+  /usr/include/x86_64-linux-gnu/bits/libc-header-start.h \
+  /usr/include/x86_64-linux-gnu/bits/local_lim.h \
+  /usr/include/x86_64-linux-gnu/bits/long-double.h \
+  /usr/include/x86_64-linux-gnu/bits/netdb.h \
+  /usr/include/x86_64-linux-gnu/bits/param.h \
+  /usr/include/x86_64-linux-gnu/bits/posix1_lim.h \
+  /usr/include/x86_64-linux-gnu/bits/posix2_lim.h \
+  /usr/include/x86_64-linux-gnu/bits/pthread_stack_min-dynamic.h \
+  /usr/include/x86_64-linux-gnu/bits/pthread_stack_min.h \
+  /usr/include/x86_64-linux-gnu/bits/pthreadtypes-arch.h \
+  /usr/include/x86_64-linux-gnu/bits/pthreadtypes.h \
+  /usr/include/x86_64-linux-gnu/bits/sched.h \
+  /usr/include/x86_64-linux-gnu/bits/select.h \
+  /usr/include/x86_64-linux-gnu/bits/semaphore.h \
+  /usr/include/x86_64-linux-gnu/bits/setjmp.h \
+  /usr/include/x86_64-linux-gnu/bits/sigaction.h \
+  /usr/include/x86_64-linux-gnu/bits/sigcontext.h \
+  /usr/include/x86_64-linux-gnu/bits/sigevent-consts.h \
+  /usr/include/x86_64-linux-gnu/bits/siginfo-arch.h \
+  /usr/include/x86_64-linux-gnu/bits/siginfo-consts.h \
+  /usr/include/x86_64-linux-gnu/bits/signal_ext.h \
+  /usr/include/x86_64-linux-gnu/bits/signum-arch.h \
+  /usr/include/x86_64-linux-gnu/bits/signum-generic.h \
+  /usr/include/x86_64-linux-gnu/bits/sigstack.h \
+  /usr/include/x86_64-linux-gnu/bits/sigstksz.h \
+  /usr/include/x86_64-linux-gnu/bits/sigthread.h \
+  /usr/include/x86_64-linux-gnu/bits/sockaddr.h \
+  /usr/include/x86_64-linux-gnu/bits/socket.h \
+  /usr/include/x86_64-linux-gnu/bits/socket_type.h \
+  /usr/include/x86_64-linux-gnu/bits/ss_flags.h \
+  /usr/include/x86_64-linux-gnu/bits/stat.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-intn.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-least.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h \
+  /usr/include/x86_64-linux-gnu/bits/stdio_lim.h \
+  /usr/include/x86_64-linux-gnu/bits/stdlib-float.h \
+  /usr/include/x86_64-linux-gnu/bits/struct_mutex.h \
+  /usr/include/x86_64-linux-gnu/bits/struct_rwlock.h \
+  /usr/include/x86_64-linux-gnu/bits/struct_stat.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-baud.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-c_cc.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-c_cflag.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-c_iflag.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-c_lflag.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-c_oflag.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-misc.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-struct.h \
+  /usr/include/x86_64-linux-gnu/bits/termios-tcflow.h \
+  /usr/include/x86_64-linux-gnu/bits/termios.h \
+  /usr/include/x86_64-linux-gnu/bits/thread-shared-types.h \
+  /usr/include/x86_64-linux-gnu/bits/time.h \
+  /usr/include/x86_64-linux-gnu/bits/time64.h \
+  /usr/include/x86_64-linux-gnu/bits/timesize.h \
+  /usr/include/x86_64-linux-gnu/bits/types.h \
+  /usr/include/x86_64-linux-gnu/bits/types/FILE.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__FILE.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__fpos64_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__fpos_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__locale_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__mbstate_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__sigset_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__sigval_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/clock_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/clockid_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/cookie_io_functions_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/locale_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/sig_atomic_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/sigevent_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/siginfo_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/sigset_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/sigval_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/stack_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_FILE.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct___jmp_buf_tag.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_iovec.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_itimerspec.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_osockaddr.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_sched_param.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_sigstack.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_timespec.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_timeval.h \
+  /usr/include/x86_64-linux-gnu/bits/types/struct_tm.h \
+  /usr/include/x86_64-linux-gnu/bits/types/time_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/timer_t.h \
+  /usr/include/x86_64-linux-gnu/bits/typesizes.h \
+  /usr/include/x86_64-linux-gnu/bits/uintn-identity.h \
+  /usr/include/x86_64-linux-gnu/bits/waitflags.h \
+  /usr/include/x86_64-linux-gnu/bits/waitstatus.h \
+  /usr/include/x86_64-linux-gnu/bits/wchar.h \
+  /usr/include/x86_64-linux-gnu/bits/wordsize.h \
+  /usr/include/x86_64-linux-gnu/curl/curl.h \
+  /usr/include/x86_64-linux-gnu/curl/curlver.h \
+  /usr/include/x86_64-linux-gnu/curl/easy.h \
+  /usr/include/x86_64-linux-gnu/curl/header.h \
+  /usr/include/x86_64-linux-gnu/curl/mprintf.h \
+  /usr/include/x86_64-linux-gnu/curl/multi.h \
+  /usr/include/x86_64-linux-gnu/curl/options.h \
+  /usr/include/x86_64-linux-gnu/curl/system.h \
+  /usr/include/x86_64-linux-gnu/curl/typecheck-gcc.h \
+  /usr/include/x86_64-linux-gnu/curl/urlapi.h \
+  /usr/include/x86_64-linux-gnu/curl/websockets.h \
+  /usr/include/x86_64-linux-gnu/gnu/stubs-64.h \
+  /usr/include/x86_64-linux-gnu/gnu/stubs.h \
+  /usr/include/x86_64-linux-gnu/sys/cdefs.h \
+  /usr/include/x86_64-linux-gnu/sys/param.h \
+  /usr/include/x86_64-linux-gnu/sys/select.h \
+  /usr/include/x86_64-linux-gnu/sys/socket.h \
+  /usr/include/x86_64-linux-gnu/sys/stat.h \
+  /usr/include/x86_64-linux-gnu/sys/time.h \
+  /usr/include/x86_64-linux-gnu/sys/ttydefaults.h \
+  /usr/include/x86_64-linux-gnu/sys/types.h \
+  /usr/include/x86_64-linux-gnu/sys/ucontext.h \
+  /usr/include/yaml.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/limits.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/stdarg.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/stdint.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/syslimits.h \
+  /usr/lib/linux/uapi/x86/asm/bitsperlong.h \
+  /usr/lib/linux/uapi/x86/asm/errno.h \
+  /usr/lib/linux/uapi/x86/asm/param.h \
+  /usr/lib/linux/uapi/x86/asm/posix_types.h \
+  /usr/lib/linux/uapi/x86/asm/posix_types_64.h \
+  /usr/lib/linux/uapi/x86/asm/socket.h \
+  /usr/lib/linux/uapi/x86/asm/sockios.h
+
 CMakeFiles/c-dshnc.dir/src/curl_uv.c.o: /home/dsh/work/ai/src/c-dshnc/src/curl_uv.c \
   /home/dsh/work/ai/src/c-dshnc/src/app.h \
   /home/dsh/work/ai/src/c-dshnc/src/arena.h \
@@ -637,6 +831,7 @@ CMakeFiles/c-dshnc.dir/src/main.c.o: /home/dsh/work/ai/src/c-dshnc/src/main.c \
   /home/dsh/work/ai/src/c-dshnc/src/app.h \
   /home/dsh/work/ai/src/c-dshnc/src/arena.h \
   /home/dsh/work/ai/src/c-dshnc/src/config.h \
+  /home/dsh/work/ai/src/c-dshnc/src/connect.h \
   /home/dsh/work/ai/src/c-dshnc/src/http.h \
   /home/dsh/work/ai/src/c-dshnc/src/json.h \
   /home/dsh/work/ai/src/c-dshnc/src/log.h \
@@ -1324,6 +1519,7 @@ c-dshnc: /lib/x86_64-linux-gnu/libbrotlicommon.so.1 \
   /usr/lib/x86_64-linux-gnu/libyaml.so \
   CMakeFiles/c-dshnc.dir/src/arena.c.o \
   CMakeFiles/c-dshnc.dir/src/config.c.o \
+  CMakeFiles/c-dshnc.dir/src/connect.c.o \
   CMakeFiles/c-dshnc.dir/src/curl_uv.c.o \
   CMakeFiles/c-dshnc.dir/src/http.c.o \
   CMakeFiles/c-dshnc.dir/src/json.c.o \
@@ -1359,11 +1555,9 @@ CMakeFiles/c-dshnc.dir/src/config.c.o:
 
 /usr/lib/x86_64-linux-gnu/libc_nonshared.a:
 
-CMakeFiles/c-dshnc.dir/src/mem.c.o:
+/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so:
 
-/usr/include/x86_64-linux-gnu/bits/param.h:
-
-/usr/include/x86_64-linux-gnu/bits/timesize.h:
+/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a:
 
 /usr/include/x86_64-linux-gnu/bits/types/cookie_io_functions_t.h:
 
@@ -1376,6 +1570,10 @@ CMakeFiles/c-dshnc.dir/src/mem.c.o:
 /usr/include/x86_64-linux-gnu/bits/dirent.h:
 
 /usr/include/x86_64-linux-gnu/bits/termios.h:
+
+/usr/include/x86_64-linux-gnu/bits/cpu-set.h:
+
+/home/dsh/work/ai/src/c-dshnc/src/arena.h:
 
 /usr/include/uv/unix.h:
 
@@ -1409,8 +1607,6 @@ CMakeFiles/c-dshnc.dir/src/mem.c.o:
 
 /usr/include/x86_64-linux-gnu/bits/types/__sigval_t.h:
 
-/usr/include/x86_64-linux-gnu/bits/posix1_lim.h:
-
 CMakeFiles/c-dshnc.dir/src/proto.c.o:
 
 /usr/include/uv/errno.h:
@@ -1431,17 +1627,9 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 
 /home/dsh/work/ai/src/c-dshnc/src/app.h:
 
-/usr/include/x86_64-linux-gnu/bits/cpu-set.h:
+/usr/include/x86_64-linux-gnu/sys/param.h:
 
-/home/dsh/work/ai/src/c-dshnc/src/arena.h:
-
-/home/dsh/work/ai/src/c-dshnc/src/curl_uv.c:
-
-/usr/include/x86_64-linux-gnu/bits/siginfo-consts.h:
-
-/usr/include/x86_64-linux-gnu/bits/sigthread.h:
-
-/lib/x86_64-linux-gnu/libgmp.so.10:
+/usr/lib/x86_64-linux-gnu/crti.o:
 
 /usr/include/x86_64-linux-gnu/bits/sigevent-consts.h:
 
@@ -1502,6 +1690,8 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 /usr/include/x86_64-linux-gnu/bits/floatn-common.h:
 
 /lib/x86_64-linux-gnu/libkeyutils.so.1:
+
+/usr/include/ctype.h:
 
 /usr/include/x86_64-linux-gnu/bits/uintn-identity.h:
 
@@ -1565,12 +1755,6 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 
 /usr/include/x86_64-linux-gnu/bits/time64.h:
 
-/usr/include/asm-generic/bitsperlong.h:
-
-/usr/lib/gcc/x86_64-linux-gnu/14/include/stdarg.h:
-
-/usr/include/x86_64-linux-gnu/bits/types/sigset_t.h:
-
 /usr/include/asm-generic/socket.h:
 
 /usr/include/x86_64-linux-gnu/bits/types/__fpos64_t.h:
@@ -1581,11 +1765,19 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 
 /usr/include/linux/limits.h:
 
+/home/dsh/work/ai/src/c-dshnc/src/connect.h:
+
 /usr/include/x86_64-linux-gnu/bits/posix2_lim.h:
 
 /home/dsh/work/ai/src/c-dshnc/src/main.c:
 
 /usr/include/x86_64-linux-gnu/bits/getopt_core.h:
+
+/usr/include/x86_64-linux-gnu/bits/timesize.h:
+
+CMakeFiles/c-dshnc.dir/src/mem.c.o:
+
+/usr/include/x86_64-linux-gnu/bits/param.h:
 
 /usr/include/x86_64-linux-gnu/bits/atomic_wide_counter.h:
 
@@ -1594,8 +1786,6 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o:
 /usr/include/x86_64-linux-gnu/bits/types/__sigset_t.h:
 
 /usr/include/x86_64-linux-gnu/curl/curlver.h:
-
-/usr/lib/gcc/x86_64-linux-gnu/14/libgcc.a:
 
 /usr/include/x86_64-linux-gnu/bits/types/__FILE.h:
 
@@ -1641,6 +1831,16 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 
 /lib/x86_64-linux-gnu/libsasl2.so.2:
 
+/usr/lib/gcc/x86_64-linux-gnu/14/include/stdarg.h:
+
+/usr/include/x86_64-linux-gnu/bits/types/sigset_t.h:
+
+/usr/include/asm-generic/bitsperlong.h:
+
+/home/dsh/work/ai/src/c-dshnc/src/connect.c:
+
+/usr/include/x86_64-linux-gnu/bits/posix1_lim.h:
+
 /home/dsh/work/ai/src/c-dshnc/src/mem.h:
 
 /usr/include/x86_64-linux-gnu/bits/sigaction.h:
@@ -1670,6 +1870,14 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 /usr/include/x86_64-linux-gnu/bits/semaphore.h:
 
 /usr/lib/x86_64-linux-gnu/libc.so:
+
+/usr/include/x86_64-linux-gnu/bits/siginfo-consts.h:
+
+/home/dsh/work/ai/src/c-dshnc/src/curl_uv.c:
+
+/usr/include/x86_64-linux-gnu/bits/sigthread.h:
+
+/lib/x86_64-linux-gnu/libgmp.so.10:
 
 /usr/include/pwd.h:
 
@@ -1779,10 +1987,6 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 
 /usr/include/x86_64-linux-gnu/curl/websockets.h:
 
-/usr/include/x86_64-linux-gnu/sys/param.h:
-
-/usr/lib/x86_64-linux-gnu/crti.o:
-
 /usr/include/x86_64-linux-gnu/sys/time.h:
 
 /usr/include/x86_64-linux-gnu/bits/types/struct_FILE.h:
@@ -1815,7 +2019,7 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 
 /home/dsh/work/ai/src/c-dshnc/src/http.h:
 
-/usr/include/ctype.h:
+CMakeFiles/c-dshnc.dir/src/connect.c.o:
 
 /home/dsh/work/ai/src/c-dshnc/src/log.c:
 
@@ -1882,5 +2086,3 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 /usr/lib/x86_64-linux-gnu/Scrt1.o:
 
 /usr/lib/gcc/x86_64-linux-gnu/14/libasan.so:
-
-/usr/lib/gcc/x86_64-linux-gnu/14/libgcc_s.so:

@@ -140,6 +140,27 @@ test('test methods are off unless enabled at runtime', async (t) => {
   assert.deepStrictEqual(viaEnv.json.result, { echo: '5' })
 })
 
+test('unicode and \\u escapes survive the control API JSON', async (t) => {
+  const { sock, ready } = startClient(t, ['--test-api'])
+  await ready
+
+  const direct = await call(sock, 'POST', '/rpc', { id: 1, method: 'test.echo', params: { value: 'привет мир' } })
+  assert.strictEqual(direct.status, 200)
+  assert.deepStrictEqual(direct.json.result, { echo: 'привет мир' })
+
+  const emoji = await call(sock, 'POST', '/rpc', { id: 2, method: 'test.echo', params: { value: '😀 ёж' } })
+  assert.deepStrictEqual(emoji.json.result, { echo: '😀 ёж' })
+
+  // raw escapes in the request body: \uXXXX (Cyrillic) and a surrogate pair (emoji)
+  const raw = '{"id":3,"method":"test.echo","params":{"value":"\\u043f\\u0440\\u0438\\u0432\\u0435\\u0442 \\ud83d\\ude00"}}'
+  const escaped = await call(sock, 'POST', '/rpc', raw)
+  assert.strictEqual(escaped.status, 200)
+  assert.deepStrictEqual(escaped.json.result, { echo: 'привет 😀' })
+
+  // the answer is UTF-8 JSON, not \u-escaped: the bytes of the word come through as is
+  assert.ok(escaped.text.includes('привет 😀'))
+})
+
 test('SIGTERM stops the client and removes the socket', async (t) => {
   const { child, sock, ready } = startClient(t)
   await ready

@@ -7,6 +7,7 @@
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
+extern char **environ;
 #endif
 
 #include "arena.h"
@@ -807,6 +808,44 @@ static void on_slot_timeout(uv_timer_t *timer) {
 
 static void on_stdin_written(uv_write_t *req, int status);
 
+#ifndef _WIN32
+/**
+ * The child inherits the environment, but if none of its locale variables asks
+ * for UTF-8 the shell tools would turn Cyrillic into '?' — so a UTF-8 locale is
+ * added when there is none. The array lives in the slot arena, as everything
+ * else about this command.
+ */
+static char **slot_env_utf8(slot_t *s) {
+  char **env = NULL;
+  int utf8 = 0;
+  int count = 0;
+  for (char **e = environ; *e; e++) {
+    count++;
+    if (!utf8 && (strncmp(*e, "LC_ALL=", 7) == 0 || strncmp(*e, "LC_CTYPE=", 9) == 0 || strncmp(*e, "LANG=", 5) == 0)) {
+      const char *v = strchr(*e, '=');
+      if (v) {
+        for (const char *q = v + 1; *q; q++) {
+          if ((q[0] == 'U' || q[0] == 'u') && (q[1] == 'T' || q[1] == 't') && (q[2] == 'F' || q[2] == 'f')) {
+            utf8 = 1;
+            break;
+          }
+        }
+      }
+    }
+  }
+  env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + 3));
+  if (!env) return NULL;
+  int i = 0;
+  for (char **e = environ; *e; e++) env[i++] = *e;
+  if (!utf8) {
+    const char *c = arena_strdup(&s->arena, "LC_ALL=C.UTF-8");
+    if (c) env[i++] = (char *)c;
+  }
+  env[i] = NULL;
+  return env;
+}
+#endif
+
 static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s) {
   proto_t *p = s->p;
   uv_loop_t *loop = p->loop;
@@ -838,6 +877,9 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   opts.exit_cb = on_slot_exit;
   opts.flags = UV_PROCESS_DETACHED;
   if (s->has_cwd) opts.cwd = s->cwd;
+#ifndef _WIN32
+  opts.env = slot_env_utf8(s);
+#endif
 
   uv_stdio_container_t stdio[3];
   memset(stdio, 0, sizeof(stdio));

@@ -450,6 +450,49 @@ test('config limits reach the status: maxConcurrent, arenaBytes, controlSlots', 
   assert.strictEqual(fetch.query.limit, '3')
 })
 
+test('unicode output of a command arrives intact', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const r = fake.waitResult(95)
+  fake.queue.push({
+    seq: 95, api: 1, method: 'exec',
+    args: { command: "printf 'привет, мир! ёж — 😀'" }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 95
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.ok, true)
+  assert.strictEqual(res.results[0].text, 'привет, мир! ёж — 😀')
+
+  // a C locale must not turn the output into question marks: the client gives
+  // the child a UTF-8 locale when the environment has none
+  const r3 = fake.waitResult(97)
+  fake.queue.push({
+    seq: 97, api: 1, method: 'exec',
+    args: { command: 'LC_ALL=C printf "ascii-only-check" ; printf "%s" "привет" | wc -c' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 97
+  fake.pushState()
+  const res3 = await r3
+  assert.strictEqual(res3.results[0].text, 'ascii-only-check12\n')
+
+  // and the command receives unicode arguments as typed
+  const r2 = fake.waitResult(96)
+  fake.queue.push({
+    seq: 96, api: 1, method: 'exec',
+    args: { command: 'printf "%s" "тест-аргумент"' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 96
+  fake.pushState()
+  const res2 = await r2
+  assert.strictEqual(res2.results[0].text, 'тест-аргумент')
+})
+
 test('own memory does not grow over repeated exchanges', async (t) => {
   const fake = await new FakeNode().start(t)
   const home = makeHome(t, fake)
