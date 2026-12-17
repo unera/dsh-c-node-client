@@ -35,6 +35,8 @@ typedef struct app {
   int ws_connected;
   int commands_running;
   int commands_slots;
+  /* set by main: drain and re-exec (SIGHUP and the control API "restart") */
+  int (*request_restart)(struct app *app);
 } app_t;
 
 #endif

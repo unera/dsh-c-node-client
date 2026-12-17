@@ -75,6 +75,12 @@ A unix socket is created with mode 0600.
 - **SIGTERM** — the same with `signals.term.timeout` (0.2 s by default).
 - **SIGHUP** — stop taking new commands, wait for the running ones without a
   timeout, then `exec` itself (same PID, fresh process image; Unix only).
+- **`restart` method of the control API** (`POST /rpc` with
+  `{"method":"restart"}`) — the same drain-then-restart on every platform: on
+  Unix it re-execs (same PID), on Windows it spawns itself detached and exits.
+  This is the way for a GUI: put a new config in place, call `restart`.
+  A SIGINT/SIGTERM that arrives during a restart drain turns it into a stop:
+  the client waits for the commands and exits instead of exec'ing.
 
 While draining the client does not ask for commands and does not send `state`
 ("I am waiting" would be a lie); it still answers the control API.

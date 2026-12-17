@@ -1049,12 +1049,16 @@ static void maybe_drain_done(proto_t *p) {
 }
 
 void proto_drain(proto_t *p, double timeout_s, proto_drain_cb cb, void *ud) {
-  if (!p || p->draining) return;
-  p->draining = 1;
-  p->drain_done = 0;
+  if (!p) return;
+  if (!p->draining) {
+    p->draining = 1;
+    p->drain_done = 0;
+    log_info("draining: no new commands%s", timeout_s > 0 ? "" : " (no timeout)");
+  }
+  /* A later signal may take over an ongoing drain: a restart that turned into
+     a stop must not exec the next image. */
   p->drain_cb = cb;
   p->drain_ud = ud;
-  log_info("draining: no new commands%s", timeout_s > 0 ? "" : " (no timeout)");
   if (timeout_s > 0) {
     uv_timer_start(&p->drain_timer, on_drain_timeout, (uint64_t)(timeout_s * 1000.0), 0);
     p->drain_timer_open = 1;

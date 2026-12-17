@@ -202,10 +202,26 @@ static int m_test_memdump(app_t *app, const jval_t *params, arena_t *arena, jbuf
   return 0;
 }
 
+static int m_restart(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz) {
+  (void)params;
+  (void)arena;
+  if (!app->request_restart) {
+    snprintf(err, errsz, "restart is not available");
+    return -1;
+  }
+  if (!app->request_restart(app)) {
+    snprintf(err, errsz, "already draining");
+    return -1;
+  }
+  jb_puts(out, "{\"ok\":true,\"draining\":true}");
+  return 0;
+}
+
 void rpc_register_builtins(void) {
   rpc_register("status.get", "process and protocol state", m_status_get);
   rpc_register("ping", "liveness check of the control API", m_ping);
   rpc_register("rpc.list", "list the registered methods", m_rpc_list);
+  rpc_register("restart", "stop taking new commands, finish the running ones, re-exec the client", m_restart);
 }
 
 void rpc_register_test_methods(void) {

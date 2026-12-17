@@ -33,19 +33,53 @@ static void after_drain_exit(void *ud) {
 #ifndef _WIN32
 static void after_drain_exec(void *ud) {
   (void)ud;
-  log_info("SIGHUP: draining done, executing %s again", g_argv[0]);
+  log_info("restart: draining done, executing %s again", g_argv[0]);
   execvp(g_argv[0], g_argv);
-  log_error("SIGHUP: exec %s failed: %s", g_argv[0], strerror(errno));
+  log_error("restart: exec %s failed: %s", g_argv[0], strerror(errno));
+  uv_stop(g_loop);
+}
+#else
+static uv_process_t g_child;
+static void after_drain_exec(void *ud) {
+  (void)ud;
+  log_info("restart: draining done, spawning %s again", g_argv[0]);
+  uv_process_options_t opts;
+  memset(&opts, 0, sizeof(opts));
+  opts.file = g_argv[0];
+  opts.args = g_argv;
+  opts.flags = UV_PROCESS_DETACHED;
+  int r = uv_spawn(g_loop, &g_child, &opts);
+  if (r != 0) log_error("restart: cannot spawn %s: %s", g_argv[0], uv_strerror(r));
   uv_stop(g_loop);
 }
 #endif
 
+static uv_timer_t g_restart_timer;
+static int g_restart_timer_started = 0;
+
+static void on_restart_later(uv_timer_t *timer) {
+  (void)timer;
+  g_restart_timer_started = 0;
+  log_info("restart: no new commands, waiting for the running ones, then restart");
+  proto_drain(g_proto, 0, after_drain_exec, NULL);
+}
+
+/* Drain and restart: one path for SIGHUP and for the control API "restart". */
+static int request_restart(app_t *app) {
+  (void)app;
+  if (g_draining) return 0;
+  g_draining = 1;
+  /* a short delay: an RPC call gets its answer out before anything happens */
+  if (!g_restart_timer_started) {
+    uv_timer_init(g_loop, &g_restart_timer);
+    g_restart_timer_started = 1;
+  }
+  uv_timer_start(&g_restart_timer, on_restart_later, 25, 0);
+  return 1;
+}
+
 static void on_sigint(uv_signal_t *handle, int signum) {
   (void)handle;
-  if (g_draining) {
-    log_warn("signal %d ignored: already draining", signum);
-    return;
-  }
   g_draining = 1;
   log_info("SIGINT: no new commands, draining up to %.2f s", g_app->cfg.sigint_timeout);
   proto_drain(g_proto, g_app->cfg.sigint_timeout, after_drain_exit, NULL);
@@ -53,10 +87,6 @@ static void on_sigint(uv_signal_t *handle, int signum) {
 
 static void on_sigterm(uv_signal_t *handle, int signum) {
   (void)handle;
-  if (g_draining) {
-    log_warn("signal %d ignored: already draining", signum);
-    return;
-  }
   g_draining = 1;
   log_info("SIGTERM: no new commands, draining up to %.2f s", g_app->cfg.sigterm_timeout);
   proto_drain(g_proto, g_app->cfg.sigterm_timeout, after_drain_exit, NULL);
@@ -64,17 +94,7 @@ static void on_sigterm(uv_signal_t *handle, int signum) {
 
 static void on_sighup(uv_signal_t *handle, int signum) {
   (void)handle;
-  if (g_draining) {
-    log_warn("signal %d ignored: already draining", signum);
-    return;
-  }
-  g_draining = 1;
-#ifdef _WIN32
-  log_warn("SIGHUP: not supported on this platform");
-#else
-  log_info("SIGHUP: no new commands, waiting for the running ones, then exec self");
-  proto_drain(g_proto, 0, after_drain_exec, NULL);
-#endif
+  if (!request_restart(g_app)) log_warn("signal %d ignored: already draining", signum);
 }
 
 static void usage(FILE *out) {
@@ -210,6 +230,7 @@ int main(int argc, char **argv) {
   g_proto = proto;
   g_app = &app;
   g_argv = argv;
+  app.request_restart = request_restart;
 
   uv_signal_t sigint, sigterm, sighup;
   uv_signal_init(&loop, &sigint);

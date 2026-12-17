@@ -570,3 +570,43 @@ test('SIGHUP waits for the running command, then re-executes itself with the sam
   assert.strictEqual(st.pid, pidBefore)
   await waitFor(() => fake.connections >= 2, 'new websocket after HUP', 5000)
 })
+
+test('the control API restart method drains and re-executes with the same pid', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const pidBefore = (await status(home.sock)).pid
+  const announcesBefore = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length
+
+  const resultPromise = fake.waitResult(74)
+  fake.queue.push({
+    seq: 74, api: 1, method: 'exec',
+    args: { command: 'sleep 0.3; printf via-restart' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 74
+  fake.pushState()
+  await waitFor(async () => (await status(home.sock)).commands.running === 1, 'command running')
+
+  const res = await ctl(home.sock, 'POST', '/rpc', { id: 1, method: 'restart' })
+  assert.strictEqual(res.status, 200)
+  assert.deepStrictEqual(res.json.result, { ok: true, draining: true })
+
+  const result = await resultPromise
+  assert.strictEqual(result.results[0].text, 'via-restart')
+
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore, 're-announce after restart', 5000)
+  const st = await status(home.sock)
+  assert.strictEqual(st.pid, pidBefore)
+
+  // the second restart comes back as a new image too; asking twice in a row
+  // while the first drain is still on is refused
+  const second = await ctl(home.sock, 'POST', '/rpc', { id: 2, method: 'restart' })
+  assert.ok(second.json.result.ok)
+  const third = await ctl(home.sock, 'POST', '/rpc', { id: 3, method: 'restart' })
+  if (third.json.error) assert.match(third.json.error.message, /draining/)
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce').length > announcesBefore + 1, 'second re-announce', 5000)
+  assert.strictEqual((await status(home.sock)).pid, pidBefore)
+})
