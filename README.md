@@ -39,6 +39,9 @@ a `state` frame), never recomputed by the client.
   roots; atomic writes, `ifVersion` staleness check, `ambiguous_edit`;
 - `job`: `start`, `output` (one ring per job for both streams, absolute offsets),
   `kill`, `list`; `MAX_JOBS=8`, ring 128 KiB each, allocated once at start;
+- `files-transfer`: `copyFromDevice` (streams the file as `POST /v1/upload-file?seq=…`,
+  `x-mode` from the file) and `copyToDevice` (streams the answer into `<path>.inprogress`,
+  checks `x-sha256`, renames atomically); SHA-256 is computed while streaming;
 - every announced api carries the client's own version `c-dshnc-<version>`, so
   the server never merges it with the JS client's contract;
 - every result carries `now` (node clock) for the `timing` rule;
@@ -54,9 +57,9 @@ a `state` frame), never recomputed by the client.
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
-Not yet: file transfer (`pipeFromDevice`/`pipeToDevice`,
-`copyFromDevice`/`copyToDevice`), `/v1/events`, `/v1/naming`, portability
-(macOS/Windows), and the local GUI itself (later).
+Not yet: `pipeFromDevice`/`pipeToDevice` (streaming a process through HTTP),
+`/v1/events`, `/v1/naming`, portability (macOS/Windows), and the local GUI
+itself (later).
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer

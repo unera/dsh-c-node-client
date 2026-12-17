@@ -9,12 +9,14 @@
  */
 #include "curl_uv.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "app.h"
 #include "mem.h"
+#include "sha256.h"
 
 #define MAGIC 0x5c0ffee
 
@@ -35,6 +37,16 @@ typedef struct xfer {
   curlu_http_cb cb;
   void *ud;
   int done;
+
+  /* streaming upload / download */
+  FILE *up_file;
+  size_t up_left;
+  int up_mode;
+  FILE *down_file;
+  int stream_mode;    /* 1 — upload, 2 — download */
+  sha256_t hash;
+  char hash_hex[65];
+  char x_sha256[65];
 } xfer_t;
 
 typedef struct wsctx wsctx_t;
@@ -160,6 +172,16 @@ static void multi_tick(curlu_t *c, curl_socket_t fd, int events) {
 static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   xfer_t *x = userdata;
   size_t n = size * nmemb;
+  if (x->down_file && x->status == 200) {
+    if (n) {
+      if (fwrite(ptr, 1, n, x->down_file) != n) {
+        snprintf(x->error, sizeof(x->error), "cannot write the file: %s", strerror(errno));
+        return 0;
+      }
+      sha256_update(&x->hash, ptr, n);
+    }
+    return n;
+  }
   if (n > x->resp_cap - x->resp_len) {
     snprintf(x->error, sizeof(x->error), "response does not fit into %d bytes", (int)x->resp_cap);
     return 0; /* curl aborts the transfer with a write error */
@@ -167,6 +189,40 @@ static size_t write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
   memcpy(x->resp + x->resp_len, ptr, n);
   x->resp_len += n;
   x->resp[x->resp_len] = '\0';
+  return n;
+}
+
+static size_t read_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+  xfer_t *x = userdata;
+  size_t want = size * nmemb;
+  if (x->up_left == 0) return 0;
+  if (want > x->up_left) want = x->up_left;
+  size_t got = fread(ptr, 1, want, x->up_file);
+  if (got == 0) return 0;
+  sha256_update(&x->hash, ptr, got);
+  x->up_left -= got;
+  return got;
+}
+
+static size_t header_cb(char *buffer, size_t size, size_t nitems, void *userdata) {
+  xfer_t *x = userdata;
+  size_t n = size * nitems;
+  if (n > 5 && strncmp(buffer, "HTTP/", 5) == 0) {
+    const char *sp = memchr(buffer, ' ', n);
+    if (sp) x->status = strtol(sp + 1, NULL, 10);
+    return n;
+  }
+  const char *name = "x-sha256:";
+  size_t nlen = strlen(name);
+  if (n > nlen && strncasecmp(buffer, name, nlen) == 0) {
+    size_t i = 0;
+    const char *v = buffer + nlen;
+    const char *end = buffer + n;
+    while (v < end && (*v == ' ' || *v == '\t')) v++;
+    while (end > v && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ')) end--;
+    while (v < end && i < sizeof(x->x_sha256) - 1) x->x_sha256[i++] = *v++;
+    x->x_sha256[i] = '\0';
+  }
   return n;
 }
 
@@ -181,6 +237,13 @@ static void xfer_reset(xfer_t *x) {
   x->error[0] = '\0';
   x->cb = NULL;
   x->ud = NULL;
+  x->up_file = NULL;
+  x->up_left = 0;
+  x->up_mode = 0;
+  x->down_file = NULL;
+  x->stream_mode = 0;
+  x->hash_hex[0] = '\0';
+  x->x_sha256[0] = '\0';
 }
 
 static void finish_http(xfer_t *x, CURLcode rc) {
@@ -196,10 +259,36 @@ static void finish_http(xfer_t *x, CURLcode rc) {
     curl_easy_getinfo(x->easy, CURLINFO_RESPONSE_CODE, &code);
     x->status = code;
   }
+  if (x->stream_mode) {
+    unsigned char digest[32];
+    sha256_final(&x->hash, digest);
+    sha256_hex(digest, x->hash_hex);
+  }
+  if (x->up_file) {
+    fclose(x->up_file);
+    x->up_file = NULL;
+  }
+  if (x->down_file) {
+    fclose(x->down_file);
+    x->down_file = NULL;
+  }
   if (x->cb) x->cb((curlu_req_t *)x, error ? 0 : x->status, x->resp, x->resp_len, error, x->ud);
   x->in_use = 0;
   x->cb = NULL;
   x->ud = NULL;
+}
+
+int curlu_req_hash(curlu_req_t *req, char *out, size_t sz) {
+  xfer_t *x = (xfer_t *)req;
+  if (!x || x->magic != MAGIC || !out || !sz) return -1;
+  snprintf(out, sz, "%s", x->hash_hex);
+  return 0;
+}
+
+void curlu_req_x_sha256(curlu_req_t *req, char *out, size_t sz) {
+  xfer_t *x = (xfer_t *)req;
+  if (x && x->magic == MAGIC && out && sz) snprintf(out, sz, "%s", x->x_sha256);
+  else if (out && sz) out[0] = '\0';
 }
 
 static xfer_t *take_xfer(curlu_t *c) {
@@ -266,6 +355,93 @@ curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const c
     return NULL;
   }
   multi_tick(c, CURL_SOCKET_TIMEOUT, 0);
+  return (curlu_req_t *)x;
+}
+
+static xfer_t *xfer_start(curlu_t *c, const char *url, const char *token, curlu_http_cb cb, void *ud) {
+  xfer_t *x = take_xfer(c);
+  if (!x) {
+    log_warn("http: no free request slot");
+    return NULL;
+  }
+  xfer_reset(x);
+  x->in_use = 1;
+  x->c = c;
+  x->cb = cb;
+  x->ud = ud;
+  if (!x->easy) x->easy = curl_easy_init();
+  if (!x->easy) {
+    x->in_use = 0;
+    return NULL;
+  }
+  curl_easy_setopt(x->easy, CURLOPT_URL, url);
+  curl_easy_setopt(x->easy, CURLOPT_PRIVATE, x);
+  curl_easy_setopt(x->easy, CURLOPT_ERRORBUFFER, x->error);
+  curl_easy_setopt(x->easy, CURLOPT_WRITEFUNCTION, write_cb);
+  curl_easy_setopt(x->easy, CURLOPT_WRITEDATA, x);
+  curl_easy_setopt(x->easy, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(x->easy, CURLOPT_TIMEOUT, 600L);
+  curl_easy_setopt(x->easy, CURLOPT_USERAGENT, "c-dshnc/" CDSHNC_VERSION);
+  if (token && *token) {
+    char auth[768];
+    snprintf(auth, sizeof(auth), "Authorization: Bearer %s", token);
+    x->headers = curl_slist_append(x->headers, auth);
+  }
+  return x;
+}
+
+static int xfer_begin(curlu_t *c, xfer_t *x) {
+  if (curl_multi_add_handle(c->multi, x->easy) != CURLM_OK) {
+    x->in_use = 0;
+    return -1;
+  }
+  multi_tick(c, CURL_SOCKET_TIMEOUT, 0);
+  return 0;
+}
+
+curlu_req_t *curlu_upload(curlu_t *c, const char *url, const char *token, FILE *src, size_t size,
+                          const char *mode, curlu_http_cb cb, void *ud) {
+  xfer_t *x = xfer_start(c, url, token, cb, ud);
+  if (!x) return NULL;
+  x->stream_mode = 1;
+  x->up_file = src;
+  x->up_left = size;
+  sha256_init(&x->hash);
+  curl_easy_setopt(x->easy, CURLOPT_UPLOAD, 1L);
+  curl_easy_setopt(x->easy, CURLOPT_CUSTOMREQUEST, "POST");
+  curl_easy_setopt(x->easy, CURLOPT_READFUNCTION, read_cb);
+  curl_easy_setopt(x->easy, CURLOPT_READDATA, x);
+  curl_easy_setopt(x->easy, CURLOPT_INFILESIZE_LARGE, (curl_off_t)size);
+  x->headers = curl_slist_append(x->headers, "Content-Type: application/octet-stream");
+  if (mode && *mode) {
+    char hm[64];
+    snprintf(hm, sizeof(hm), "x-mode: %s", mode);
+    x->headers = curl_slist_append(x->headers, hm);
+  }
+  curl_easy_setopt(x->easy, CURLOPT_HTTPHEADER, x->headers);
+  if (xfer_begin(c, x) != 0) {
+    fclose(src);
+    return NULL;
+  }
+  return (curlu_req_t *)x;
+}
+
+curlu_req_t *curlu_download(curlu_t *c, const char *url, const char *token, FILE *dst,
+                            curlu_http_cb cb, void *ud) {
+  xfer_t *x = xfer_start(c, url, token, cb, ud);
+  if (!x) return NULL;
+  x->stream_mode = 2;
+  x->down_file = dst;
+  sha256_init(&x->hash);
+  curl_easy_setopt(x->easy, CURLOPT_POST, 1L);
+  curl_easy_setopt(x->easy, CURLOPT_POSTFIELDSIZE, 0L);
+  curl_easy_setopt(x->easy, CURLOPT_POSTFIELDS, "");
+  curl_easy_setopt(x->easy, CURLOPT_HEADERFUNCTION, header_cb);
+  curl_easy_setopt(x->easy, CURLOPT_HEADERDATA, x);
+  if (xfer_begin(c, x) != 0) {
+    fclose(dst);
+    return NULL;
+  }
   return (curlu_req_t *)x;
 }
 

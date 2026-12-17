@@ -100,6 +100,12 @@ typedef struct slot {
   size_t err_total;
   int cancelled;
   int is_approve; /* this slot runs the local approval dialogue */
+  int is_transfer; /* 1 — copyFromDevice, 2 — copyToDevice */
+  FILE *transfer_file;
+  char transfer_target[PATH_MAX];
+  char transfer_part[PATH_MAX + 32];
+  size_t transfer_size;
+  char transfer_mode[16];
   int flush_wait; /* a #INTERNAL.FLUSH barrier waiting for the other slots */
 
   uv_process_t proc;
@@ -402,7 +408,18 @@ static void announce_apis_json(jbuf_t *b) {
     "\"signal\":{\"type\":\"string\",\"enum\":[\"SIGTERM\",\"SIGKILL\"]}},"
     "\"required\":[\"id\"],\"additionalProperties\":false}},"
     "{\"method\":\"list\",\"description\":\"list jobs\","
-    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]}]");
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]},"
+    "{\"name\":\"files-transfer\",\"version\":\"");
+  jb_puts(b, ver);
+  jb_puts(b, "\",\"description\":\"file transfer between the node and the host in one request\",\"methods\":["
+    "{\"method\":\"copyFromDevice\",\"description\":\"upload a file from the node to the host\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"copyToDevice\",\"description\":\"download a file from the host to the node\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}}]}]");
 }
 
 static void announce_apply_rules_json(jbuf_t *b) {
@@ -2185,6 +2202,182 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
   api_fail(s, "unknown_method", "files: unknown method");
 }
 
+/* ── files-transfer: one HTTP request per file ───────────────────────── */
+
+static void transfer_fail_from_body(slot_t *s, long status, const char *body, size_t len, const char *err) {
+  char code[64];
+  char message[512];
+  if (err) {
+    snprintf(code, sizeof(code), "transfer_failed");
+    snprintf(message, sizeof(message), "transfer failed: %s", err);
+  } else {
+    snprintf(code, sizeof(code), "http_%ld", status);
+    message[0] = '\0';
+    if (body && len) {
+      arena_t a;
+      if (arena_init(&a, 8192)) {
+        char *text = arena_alloc(&a, len + 1);
+        if (text) {
+          memcpy(text, body, len);
+          text[len] = '\0';
+          const char *perr = NULL;
+          jval_t *root = json_parse(&a, text, &perr);
+          if (root) {
+            const char *c = json_str(json_obj_get(root, "code"), NULL);
+            const char *m = json_str(json_obj_get(root, "message"), NULL);
+            if (c) snprintf(code, sizeof(code), "%s", c);
+            if (m) snprintf(message, sizeof(message), "%s", m);
+          }
+        }
+        arena_destroy(&a);
+      }
+    }
+    if (!message[0]) snprintf(message, sizeof(message), "the server refused (%ld)", status);
+  }
+  log_warn("transfer: %s: %s", code, message);
+  api_fail(s, code, message);
+}
+
+static void on_transfer_done(curlu_req_t *req, long status, const char *body, size_t len,
+                             const char *error, void *ud);
+
+static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
+  const char *method = json_str(json_obj_get(cmd, "method"), "");
+  const jval_t *args = json_obj_get(cmd, "args");
+  const char *path = json_str(json_obj_get(args, "path"), NULL);
+  char target[PATH_MAX], err[512] = "";
+  if (file_target(p, path, target, sizeof(target), err, sizeof(err)) != 0) {
+    api_fail(s, "path_denied", err);
+    return;
+  }
+  const char *mode = json_str(json_obj_get(args, "mode"), NULL);
+  snprintf(s->transfer_target, sizeof(s->transfer_target), "%s", target);
+  if (mode && *mode) snprintf(s->transfer_mode, sizeof(s->transfer_mode), "%s", mode);
+
+  char url[1400];
+  if (strcmp(method, "copyFromDevice") == 0) {
+    struct stat st;
+    if (stat(target, &st) != 0) {
+      api_fail(s, "not_found", "no such file");
+      return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      api_fail(s, "bad_args", "this is a directory");
+      return;
+    }
+    FILE *f = fopen(target, "rb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    s->is_transfer = 1;
+    s->transfer_file = f;
+    s->transfer_size = (size_t)st.st_size;
+    char q[128];
+    snprintf(q, sizeof(q), "/v1/upload-file?seq=%ld", s->seq);
+    url_join(url, sizeof(url), p->app->cfg.server, q);
+    char modebuf[32];
+    if (s->transfer_mode[0]) snprintf(modebuf, sizeof(modebuf), "%s", s->transfer_mode);
+    else snprintf(modebuf, sizeof(modebuf), "%o", (unsigned)(st.st_mode & 0777));
+    log_info("command seq=%ld: copyFromDevice %s (%zu bytes)", s->seq, target, s->transfer_size);
+    if (!curlu_upload(p->net, url, p->app->cfg.token, f, s->transfer_size, modebuf, on_transfer_done, s)) {
+      fclose(f);
+      s->transfer_file = NULL;
+      api_fail(s, "transfer_failed", "cannot start the upload");
+    }
+    return;
+  }
+  if (strcmp(method, "copyToDevice") == 0) {
+    snprintf(s->transfer_part, sizeof(s->transfer_part), "%s.inprogress", target);
+    file_mkdirs(s->transfer_part);
+    FILE *f = fopen(s->transfer_part, "wb");
+    if (!f) {
+      api_fail(s, "internal", strerror(errno));
+      return;
+    }
+    s->is_transfer = 2;
+    s->transfer_file = f;
+    char q[128];
+    snprintf(q, sizeof(q), "/v1/download-file?seq=%ld", s->seq);
+    url_join(url, sizeof(url), p->app->cfg.server, q);
+    log_info("command seq=%ld: copyToDevice %s", s->seq, target);
+    if (!curlu_download(p->net, url, p->app->cfg.token, f, on_transfer_done, s)) {
+      fclose(f);
+      s->transfer_file = NULL;
+      unlink(s->transfer_part);
+      api_fail(s, "transfer_failed", "cannot start the download");
+    }
+    return;
+  }
+  api_fail(s, "unknown_method", "files-transfer: unknown method");
+}
+
+static void on_transfer_done(curlu_req_t *req, long status, const char *body, size_t len,
+                             const char *error, void *ud) {
+  slot_t *s = ud;
+  proto_t *p = s->p;
+  s->transfer_file = NULL; /* closed by the transport */
+  if (error) {
+    if (s->is_transfer == 2 && s->transfer_part[0]) unlink(s->transfer_part);
+    transfer_fail_from_body(s, 0, NULL, 0, error);
+    return;
+  }
+  if (status != 200) {
+    if (s->is_transfer == 2 && s->transfer_part[0]) unlink(s->transfer_part);
+    transfer_fail_from_body(s, status, body, len, NULL);
+    return;
+  }
+  char hash[65];
+  curlu_req_hash(req, hash, sizeof(hash));
+  if (s->is_transfer == 1) {
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 512);
+    jb_puts(&t, "{\"path\":"); jb_json_str(&t, s->transfer_target);
+    jb_printf(&t, ",\"bytes\":%zu,\"sha256\":", s->transfer_size);
+    jb_json_str(&t, hash);
+    jb_puts(&t, "}");
+    if (t.oom) api_fail(s, "internal", "arena exhausted");
+    else api_text(s, t.data);
+    return;
+  }
+  /* download: verify the hash the server named, then move into place */
+  char expected[65];
+  curlu_req_x_sha256(req, expected, sizeof(expected));
+  if (expected[0] && strcmp(expected, hash) != 0) {
+    unlink(s->transfer_part);
+    char msg[256];
+    snprintf(msg, sizeof(msg), "sha256 mismatch: expected %s, got %s", expected, hash);
+    api_fail(s, "hash_mismatch", msg);
+    return;
+  }
+  struct stat st;
+  if (stat(s->transfer_part, &st) != 0) {
+    api_fail(s, "internal", "the downloaded file disappeared");
+    return;
+  }
+  mode_t fmode = 0600;
+  struct stat existing;
+  if (stat(s->transfer_target, &existing) == 0) fmode = existing.st_mode & 0777;
+  if (s->transfer_mode[0]) fmode = (mode_t)(strtol(s->transfer_mode, NULL, 8) & 0777);
+  chmod(s->transfer_part, fmode);
+  if (rename(s->transfer_part, s->transfer_target) != 0) {
+    unlink(s->transfer_part);
+    api_fail(s, "internal", strerror(errno));
+    return;
+  }
+  char abs[PATH_MAX];
+  snprintf(abs, sizeof(abs), "%s", s->transfer_target);
+  jbuf_t t;
+  jb_init_arena(&t, &s->arena, 512);
+  jb_puts(&t, "{\"path\":"); jb_json_str(&t, abs);
+  jb_printf(&t, ",\"bytes\":%lld,\"sha256\":", (long long)st.st_size);
+  jb_json_str(&t, hash);
+  jb_puts(&t, "}");
+  if (t.oom) api_fail(s, "internal", "arena exhausted");
+  else api_text(s, t.data);
+  (void)p;
+}
+
 /* ── job: long running processes with an output ring ─────────────────── */
 
 static long long wall_ms(void) {
@@ -2652,6 +2845,12 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->err_total = 0;
   s->cancelled = 0;
   s->is_approve = 0;
+  s->is_transfer = 0;
+  s->transfer_file = NULL;
+  s->transfer_target[0] = '\0';
+  s->transfer_part[0] = '\0';
+  s->transfer_size = 0;
+  s->transfer_mode[0] = '\0';
   s->flush_wait = 0;
   s->in_open = 0;
   s->started = time(NULL);
@@ -2725,6 +2924,10 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   }
   if (strcmp(api_name, "job") == 0) {
     handle_job(p, s, cmd);
+    return;
+  }
+  if (strcmp(api_name, "files-transfer") == 0) {
+    handle_transfer(p, s, cmd);
     return;
   }
   if (strcmp(api_name, "shell") != 0 || strcmp(method, "exec") != 0) {

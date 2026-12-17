@@ -9,6 +9,7 @@
 #define CDSHNC_CURL_UV_H
 
 #include <stddef.h>
+#include <stdio.h>
 
 #include <curl/curl.h>
 #include <uv.h>
@@ -43,6 +44,23 @@ curlu_req_t *curlu_http(curlu_t *c, const char *method, const char *url, const c
                         const char *content_type, const char *body, size_t body_len,
                         curlu_http_cb cb, void *ud);
 void curlu_req_free(curlu_req_t *req);
+
+/**
+ * Upload a file as the request body (streamed from `src`, `size` bytes known).
+ * The answer (JSON or error body) still lands in the response buffer.
+ */
+curlu_req_t *curlu_upload(curlu_t *c, const char *url, const char *token, FILE *src, size_t size,
+                          const char *mode, curlu_http_cb cb, void *ud);
+/**
+ * Download a POST answer into `dst` as it arrives. `hash_hex` (64 bytes) gets
+ * the SHA-256 of the received bytes; `x_sha256` (65 bytes) the server's
+ * `x-sha256` header when it sends one.
+ */
+curlu_req_t *curlu_download(curlu_t *c, const char *url, const char *token, FILE *dst,
+                            curlu_http_cb cb, void *ud);
+/** SHA-256 of the last upload/download of this request (hex, 65 bytes). */
+int curlu_req_hash(curlu_req_t *req, char *out, size_t sz);
+void curlu_req_x_sha256(curlu_req_t *req, char *out, size_t sz);
 
 /** Open a WebSocket; `token` goes into Sec-WebSocket-Protocol, never the URL. */
 curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,

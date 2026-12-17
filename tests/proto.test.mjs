@@ -6,7 +6,7 @@ import assert from 'node:assert'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -38,6 +38,8 @@ class FakeNode {
     this.autoPong = true
     this.announceEpochMismatch = false
     this.resultWaiters = new Map()
+    this.uploadWaiters = new Map()
+    this.downloads = new Map()
     this.ws = null
   }
 
@@ -45,7 +47,7 @@ class FakeNode {
     this.server = http.createServer((req, res) => {
       const chunks = []
       req.on('data', (c) => chunks.push(c))
-      req.on('end', () => this.route(req, res, Buffer.concat(chunks).toString('utf8')))
+      req.on('end', () => this.route(req, res, Buffer.concat(chunks)))
     })
     this.wss = new WebSocketServer({ noServer: true })
     this.server.on('upgrade', (req, socket, head) => {
@@ -79,10 +81,11 @@ class FakeNode {
     return this
   }
 
-  route (req, res, body) {
+  route (req, res, raw) {
     const url = new URL(req.url, 'http://x')
-    const entry = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), headers: req.headers, body: null }
-    if (body) { try { entry.body = JSON.parse(body) } catch { entry.body = body } }
+    const text = raw.toString('utf8')
+    const entry = { method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams), headers: req.headers, body: null, raw }
+    if (text) { try { entry.body = JSON.parse(text) } catch { entry.body = text } }
     this.requests.push(entry)
     const json = (code, obj) => {
       const text = JSON.stringify(obj)
@@ -124,6 +127,23 @@ class FakeNode {
       }
       return json(200, { commands, ready: this.queue.length, epoch: this.epoch, max_commandno: this.maxCommandno })
     }
+    if (req.method === 'POST' && url.pathname === '/dsh-nodes/v1/upload-file') {
+      const seq = Number(url.searchParams.get('seq'))
+      const waiter = this.uploadWaiters.get(seq)
+      if (waiter) { this.uploadWaiters.delete(seq); waiter(entry) }
+      return json(200, { ok: true, bytes: entry.raw.length })
+    }
+    if (req.method === 'POST' && url.pathname === '/dsh-nodes/v1/download-file') {
+      const seq = Number(url.searchParams.get('seq'))
+      const file = this.downloads.get(seq)
+      if (!file) return json(404, { code: 'bad_request', message: 'no such transfer' })
+      const buf = Buffer.from(file.content)
+      const headers = { 'content-type': 'application/octet-stream', 'content-length': buf.length }
+      if (file.sha256 !== null) headers['x-sha256'] = file.sha256
+      res.writeHead(200, headers)
+      res.end(buf)
+      return
+    }
     const m = /^\/dsh-nodes\/v1\/commands\/(\d+)\/result$/.exec(url.pathname)
     if (req.method === 'POST' && m) {
       const seq = Number(m[1])
@@ -138,6 +158,13 @@ class FakeNode {
     const a = (this.apis ?? []).find((x) => x.name === name)
     if (!a) throw new Error(`api ${name} was not announced`)
     return a.id
+  }
+
+  waitUpload (seq, timeout = 5000) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`no upload for command ${seq}`)), timeout)
+      this.uploadWaiters.set(seq, (entry) => { clearTimeout(timer); resolve(entry) })
+    })
   }
 
   pushState (ws = this.ws) {
@@ -991,7 +1018,7 @@ test('announce declares shell, session and files with own versions and rules', a
   await ready
   const announce = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'announce')
   const names = announce.body.apis.map((a) => a.name)
-  assert.deepStrictEqual(names, ['shell', 'session', 'files', 'job'])
+  assert.deepStrictEqual(names, ['shell', 'session', 'files', 'job', 'files-transfer'])
   for (const api of announce.body.apis) {
     assert.match(api.version, /^c-dshnc-\d+\.\d+\.\d+$/, `api ${api.name} has its own version`)
     assert.ok(Array.isArray(api.methods) && api.methods.length >= 1)
@@ -1192,4 +1219,65 @@ test('job: start, read output by offset, kill and list', async (t) => {
   assert.strictEqual(o3.status, 'killed')
   const nope = await call(408, 'output', { id: 'job-nope' })
   assert.strictEqual(nope.code, 'no_such_job')
+})
+
+
+test('files-transfer: copyFromDevice uploads, copyToDevice downloads and verifies sha256', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-tr-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const tid = fake.apiId('files-transfer')
+
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: tid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  // upload: the node sends the file bytes
+  const src = join(dir, 'up.bin')
+  const content = Buffer.from('привет transfer — 123\n')
+  writeFileSync(src, content)
+  const uploadPromise = fake.waitUpload(501)
+  const upRes = await call(501, 'copyFromDevice', { path: src })
+  assert.strictEqual(upRes.ok, true)
+  const entry = await uploadPromise
+  assert.strictEqual(entry.headers.authorization, 'Bearer node-token')
+  assert.deepStrictEqual(entry.raw, content)
+  assert.match(entry.headers['x-mode'], /^[0-7]+$/)
+  const upj = JSON.parse(upRes.results[0].text)
+  assert.strictEqual(upj.bytes, content.length)
+  assert.strictEqual(upj.sha256, createHash('sha256').update(content).digest('hex'))
+
+  // download: the server sends the bytes and names the sha256
+  const dlContent = 'скачано с сервера\n'
+  fake.downloads.set(502, { content: dlContent, sha256: createHash('sha256').update(dlContent).digest('hex') })
+  const dst = join(dir, 'down', 'file.txt')
+  const dlRes = await call(502, 'copyToDevice', { path: dst })
+  assert.strictEqual(dlRes.ok, true)
+  assert.strictEqual(readFileSync(dst, 'utf8'), dlContent)
+  assert.strictEqual(existsSync(dst + '.inprogress'), false)
+  assert.strictEqual(JSON.parse(dlRes.results[0].text).sha256,
+    createHash('sha256').update(dlContent).digest('hex'))
+
+  // a wrong sha256 is refused and no file is left behind
+  fake.downloads.set(503, { content: 'битые данные', sha256: '0'.repeat(64) })
+  const badDst = join(dir, 'bad.txt')
+  const bad = await call(503, 'copyToDevice', { path: badDst })
+  assert.strictEqual(bad.ok, false)
+  assert.strictEqual(bad.code, 'hash_mismatch')
+  assert.strictEqual(existsSync(badDst), false)
+  assert.strictEqual(existsSync(badDst + '.inprogress'), false)
+
+  // a path outside the roots is refused before any request
+  const denied = await call(504, 'copyFromDevice', { path: '/etc/hostname' })
+  assert.strictEqual(denied.ok, false)
+  assert.strictEqual(denied.code, 'path_denied')
 })
