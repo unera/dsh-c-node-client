@@ -48,6 +48,7 @@ struct curlu {
   xfer_t *xfers;
   int xfer_count;
   int resp_cap;
+  wsctx_t *ws;      /* one socket per client, allocated at init, reused on reconnect */
 };
 
 struct sockctx {
@@ -293,6 +294,7 @@ struct wsctx {
   int connected;
   int finished;
   int close_sent;
+  int busy;         /* in use or closing: the next open waits for the close */
   /* a frame is assembled here before it reaches the protocol: 64 KiB is far
      more than any frame this protocol sends */
   char accum[64 * 1024];
@@ -304,40 +306,23 @@ struct wsctx {
   void *ud;
 };
 
-static void ws_free(wsctx_t *ws) {
-  if (ws->easy) {
-    curl_multi_remove_handle(ws->c->multi, ws->easy);
-    curl_easy_cleanup(ws->easy);
-    ws->easy = NULL;
-  }
-  curl_slist_free_all(ws->headers);
-  ws->headers = NULL;
-  ws->magic = 0;
-  free(ws);
-}
-
 static void on_ws_poll_close(uv_handle_t *h) {
   wsctx_t *ws = h->data;
-  ws_free(ws);
+  ws->poll_inited = 0;
+  ws->busy = 0;
 }
 
 static void ws_finish(wsctx_t *ws, int code, const char *reason) {
   if (!ws || ws->finished) return;
   ws->finished = 1;
   ws->connected = 0;
-  if (ws->easy) {
-    curl_multi_remove_handle(ws->c->multi, ws->easy);
-    curl_easy_cleanup(ws->easy);
-    ws->easy = NULL;
-  }
-  curl_slist_free_all(ws->headers);
-  ws->headers = NULL;
+  if (ws->easy) curl_multi_remove_handle(ws->c->multi, ws->easy);
   if (ws->on_close) ws->on_close(ws->ud, code, reason ? reason : "");
   if (ws->poll_inited) {
     uv_poll_stop(&ws->poll);
     uv_close((uv_handle_t *)&ws->poll, on_ws_poll_close);
   } else {
-    ws_free(ws);
+    ws->busy = 0;
   }
 }
 
@@ -400,24 +385,34 @@ static void ws_poll_cb(uv_poll_t *poll, int status, int events) {
 curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
                           curlu_ws_open_cb on_open, curlu_ws_text_cb on_text,
                           curlu_ws_close_cb on_close, void *ud, char *err, size_t errsz) {
-  wsctx_t *ws = calloc(1, sizeof(*ws));
+  wsctx_t *ws = c->ws;
   if (!ws) {
-    snprintf(err, errsz, "out of memory");
+    snprintf(err, errsz, "websocket context is not allocated");
+    return NULL;
+  }
+  if (ws->busy) {
+    snprintf(err, errsz, "websocket is still open or closing");
     return NULL;
   }
   ws->magic = MAGIC;
   ws->kind = 2;
-  ws->c = c;
+  ws->accum_cap = sizeof(ws->accum);
+  ws->busy = 1;
+  ws->finished = 0;
+  ws->connected = 0;
+  ws->close_sent = 0;
+  ws->accum_len = 0;
   ws->on_open = on_open;
   ws->on_text = on_text;
   ws->on_close = on_close;
   ws->ud = ud;
-  ws->accum_cap = sizeof(ws->accum);
+  ws->c = c;
 
-  ws->easy = curl_easy_init();
+  if (!ws->easy) ws->easy = curl_easy_init();
+  else curl_easy_reset(ws->easy);
   if (!ws->easy) {
+    ws->busy = 0;
     snprintf(err, errsz, "curl_easy_init failed");
-    free(ws);
     return NULL;
   }
   curl_easy_setopt(ws->easy, CURLOPT_URL, url);
@@ -425,16 +420,16 @@ curlu_ws_t *curlu_ws_open(curlu_t *c, const char *url, const char *token,
   curl_easy_setopt(ws->easy, CURLOPT_CONNECT_ONLY, 2L);
   curl_easy_setopt(ws->easy, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(ws->easy, CURLOPT_USERAGENT, "c-dshnc/" CDSHNC_VERSION);
-  char proto[768];
-  snprintf(proto, sizeof(proto), "Sec-WebSocket-Protocol: %s", token ? token : "");
-  ws->headers = curl_slist_append(ws->headers, proto);
+  if (!ws->headers) {
+    char proto[768];
+    snprintf(proto, sizeof(proto), "Sec-WebSocket-Protocol: %s", token ? token : "");
+    ws->headers = curl_slist_append(ws->headers, proto);
+  }
   curl_easy_setopt(ws->easy, CURLOPT_HTTPHEADER, ws->headers);
 
   if (curl_multi_add_handle(c->multi, ws->easy) != CURLM_OK) {
+    ws->busy = 0;
     snprintf(err, errsz, "curl_multi_add_handle failed");
-    curl_easy_cleanup(ws->easy);
-    curl_slist_free_all(ws->headers);
-    free(ws);
     return NULL;
   }
   multi_tick(c, CURL_SOCKET_TIMEOUT, 0);
@@ -550,6 +545,13 @@ int curlu_init(curlu_t **out, uv_loop_t *loop, int max_requests, int resp_cap,
   uv_timer_init(loop, &c->timer);
   c->timer.data = c;
 
+  c->ws = calloc(1, sizeof(*c->ws));
+  if (!c->ws) {
+    snprintf(err, errsz, "out of memory");
+    curl_multi_cleanup(c->multi);
+    free(c);
+    return -1;
+  }
   c->xfer_count = max_requests;
   c->resp_cap = resp_cap;
   c->xfers = calloc((size_t)max_requests, sizeof(*c->xfers));
@@ -602,6 +604,12 @@ void curlu_close(curlu_t *c) {
     x->resp = NULL;
   }
   free(c->xfers);
+  if (c->ws) {
+    if (c->ws->easy) curl_easy_cleanup(c->ws->easy);
+    curl_slist_free_all(c->ws->headers);
+    free(c->ws);
+    c->ws = NULL;
+  }
   curl_multi_cleanup(c->multi);
   c->multi = NULL;
   curl_global_cleanup();

@@ -461,7 +461,10 @@ static void open_ws(proto_t *p) {
   ws_url_of(p->app->cfg.server, url, sizeof(url));
   char err[256] = "";
   p->ws = curlu_ws_open(p->net, url, p->app->cfg.token, ws_on_open, ws_on_text, ws_on_close, p, err, sizeof(err));
-  if (!p->ws) log_warn("ws: cannot open %s: %s", url, err);
+  if (!p->ws) {
+    log_warn("ws: cannot open %s: %s", url, err);
+    schedule_retry(p, 200);
+  }
 }
 
 /* ── generations ─────────────────────────────────────────────────────── */

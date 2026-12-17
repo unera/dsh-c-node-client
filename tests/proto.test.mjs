@@ -367,10 +367,15 @@ test('ping is answered with pong and a missed pong reconnects the socket', async
   assert.strictEqual((await status(home.sock)).wsConnected, true)
 
   // the server goes silent: no pong must be seen as a dead link
+  const memBefore = (await status(home.sock)).mem
   fake.autoPong = false
   const pingsBefore = fake.frames.filter((f) => f.t === 'ping').length
   await waitFor(() => fake.frames.filter((f) => f.t === 'ping').length > pingsBefore, 'second ping', 5000)
   await waitFor(() => fake.connections >= 2, 'reconnect after missed pong', 8000)
+  await sleep(200)
+  const memAfter = (await status(home.sock)).mem
+  assert.strictEqual(memAfter.blocks, memBefore.blocks, `ws reconnect allocated: ${JSON.stringify(memBefore)} → ${JSON.stringify(memAfter)}`)
+  assert.strictEqual(memAfter.allocs, memBefore.allocs, `ws reconnect called our malloc: ${JSON.stringify(memBefore)} → ${JSON.stringify(memAfter)}`)
 })
 
 test('commands run in parallel up to maxConcurrent', async (t) => {
