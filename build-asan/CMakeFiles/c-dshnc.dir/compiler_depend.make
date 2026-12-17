@@ -1090,6 +1090,7 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o: /home/dsh/work/ai/src/c-dshnc/src/proto.c 
   /home/dsh/work/ai/src/c-dshnc/src/json.h \
   /home/dsh/work/ai/src/c-dshnc/src/log.h \
   /home/dsh/work/ai/src/c-dshnc/src/proto.h \
+  /home/dsh/work/ai/src/c-dshnc/src/sha256.h \
   /usr/include/alloca.h \
   /usr/include/arpa/inet.h \
   /usr/include/asm-generic/bitsperlong.h \
@@ -1466,6 +1467,33 @@ CMakeFiles/c-dshnc.dir/src/rpc.c.o: /home/dsh/work/ai/src/c-dshnc/src/rpc.c \
   /usr/lib/linux/uapi/x86/asm/socket.h \
   /usr/lib/linux/uapi/x86/asm/sockios.h
 
+CMakeFiles/c-dshnc.dir/src/sha256.c.o: /home/dsh/work/ai/src/c-dshnc/src/sha256.c \
+  /home/dsh/work/ai/src/c-dshnc/src/sha256.h \
+  /usr/include/features-time64.h \
+  /usr/include/features.h \
+  /usr/include/stdc-predef.h \
+  /usr/include/stdint.h \
+  /usr/include/string.h \
+  /usr/include/strings.h \
+  /usr/include/x86_64-linux-gnu/bits/libc-header-start.h \
+  /usr/include/x86_64-linux-gnu/bits/long-double.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-intn.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-least.h \
+  /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h \
+  /usr/include/x86_64-linux-gnu/bits/time64.h \
+  /usr/include/x86_64-linux-gnu/bits/timesize.h \
+  /usr/include/x86_64-linux-gnu/bits/types.h \
+  /usr/include/x86_64-linux-gnu/bits/types/__locale_t.h \
+  /usr/include/x86_64-linux-gnu/bits/types/locale_t.h \
+  /usr/include/x86_64-linux-gnu/bits/typesizes.h \
+  /usr/include/x86_64-linux-gnu/bits/wchar.h \
+  /usr/include/x86_64-linux-gnu/bits/wordsize.h \
+  /usr/include/x86_64-linux-gnu/gnu/stubs-64.h \
+  /usr/include/x86_64-linux-gnu/gnu/stubs.h \
+  /usr/include/x86_64-linux-gnu/sys/cdefs.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h \
+  /usr/lib/gcc/x86_64-linux-gnu/14/include/stdint.h
+
 c-dshnc: /lib/x86_64-linux-gnu/libbrotlicommon.so.1 \
   /lib/x86_64-linux-gnu/libbrotlidec.so.1 \
   /lib/x86_64-linux-gnu/libc.so.6 \
@@ -1528,8 +1556,11 @@ c-dshnc: /lib/x86_64-linux-gnu/libbrotlicommon.so.1 \
   CMakeFiles/c-dshnc.dir/src/mem.c.o \
   CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o \
   CMakeFiles/c-dshnc.dir/src/proto.c.o \
-  CMakeFiles/c-dshnc.dir/src/rpc.c.o
+  CMakeFiles/c-dshnc.dir/src/rpc.c.o \
+  CMakeFiles/c-dshnc.dir/src/sha256.c.o
 
+
+CMakeFiles/c-dshnc.dir/src/sha256.c.o:
 
 CMakeFiles/c-dshnc.dir/src/rpc.c.o:
 
@@ -1807,6 +1838,10 @@ CMakeFiles/c-dshnc.dir/src/mem.c.o:
 
 /usr/include/x86_64-linux-gnu/bits/types/time_t.h:
 
+/usr/lib/gcc/x86_64-linux-gnu/14/libasan_preinit.o:
+
+/lib64/ld-linux-x86-64.so.2:
+
 /usr/include/x86_64-linux-gnu/sys/types.h:
 
 CMakeFiles/c-dshnc.dir/src/arena.c.o:
@@ -1844,6 +1879,10 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 /home/dsh/work/ai/src/c-dshnc/src/mem.h:
 
 /usr/include/x86_64-linux-gnu/bits/sigaction.h:
+
+/usr/lib/gcc/x86_64-linux-gnu/14/libasan.so:
+
+/usr/lib/x86_64-linux-gnu/Scrt1.o:
 
 /usr/include/time.h:
 
@@ -1926,10 +1965,6 @@ CMakeFiles/c-dshnc.dir/src/arena.c.o:
 /usr/include/x86_64-linux-gnu/bits/select.h:
 
 /usr/include/x86_64-linux-gnu/bits/time.h:
-
-/usr/include/x86_64-linux-gnu/bits/ss_flags.h:
-
-/usr/include/x86_64-linux-gnu/bits/types/sig_atomic_t.h:
 
 /home/dsh/work/ai/src/c-dshnc/src/arena.c:
 
@@ -2023,7 +2058,15 @@ CMakeFiles/c-dshnc.dir/src/connect.c.o:
 
 /home/dsh/work/ai/src/c-dshnc/src/log.c:
 
+/usr/include/x86_64-linux-gnu/bits/ss_flags.h:
+
+/usr/include/x86_64-linux-gnu/bits/types/sig_atomic_t.h:
+
+/home/dsh/work/ai/src/c-dshnc/src/sha256.h:
+
 /home/dsh/work/ai/src/c-dshnc/src/proto.h:
+
+/home/dsh/work/ai/src/c-dshnc/src/sha256.c:
 
 /lib/x86_64-linux-gnu/libbrotlicommon.so.1:
 
@@ -2036,10 +2079,6 @@ CMakeFiles/c-dshnc.dir/src/connect.c.o:
 /lib/x86_64-linux-gnu/libgssapi_krb5.so.2:
 
 /lib/x86_64-linux-gnu/libkrb5.so.3:
-
-/lib64/ld-linux-x86-64.so.2:
-
-/usr/lib/gcc/x86_64-linux-gnu/14/libasan_preinit.o:
 
 /lib/x86_64-linux-gnu/libidn2.so.0:
 
@@ -2082,7 +2121,3 @@ CMakeFiles/c-dshnc.dir/src/connect.c.o:
 /usr/include/asm-generic/param.h:
 
 /usr/lib/gcc/x86_64-linux-gnu/14/crtbeginS.o:
-
-/usr/lib/x86_64-linux-gnu/Scrt1.o:
-
-/usr/lib/gcc/x86_64-linux-gnu/14/libasan.so:

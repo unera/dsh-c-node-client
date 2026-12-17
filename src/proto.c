@@ -45,6 +45,39 @@ static const char OOM_RESULT[] =
 
 typedef struct proto proto_t;
 
+#define MAX_JOBS 8
+#define JOB_RING (64 * 1024)
+
+enum { JOB_FREE = 0, JOB_RUNNING, JOB_STOPPING, JOB_COMPLETED, JOB_KILLED, JOB_FAILED };
+
+typedef struct job {
+  proto_t *p;
+  int used;
+  int status;
+  char id[40];
+  char command[512];
+  char sandbox_mode[8];
+  long long started_ms;
+  long long ended_ms;
+  int exit_code;
+  int exit_signal;
+
+  uv_process_t proc;
+  uv_pipe_t out_pipe;
+  uv_pipe_t err_pipe;
+  uv_timer_t timer;
+  int proc_open, out_open, err_open, timer_open, timer_started;
+  int proc_exited, out_closed, err_closed;
+
+  /* one ring for both streams, framed: [4-byte len][1-byte tag][payload] —
+     the offsets stay absolute and compare across stdout and stderr */
+  char *ring;
+  size_t ring_len;
+  size_t ring_payload;
+  unsigned long long total;
+  unsigned long long cursor;
+} job_t;
+
 typedef struct slot {
   proto_t *p;
   int state;
@@ -132,6 +165,8 @@ struct proto {
   char api_names[16][32];
   int api_count;
   time_t started;
+  job_t jobs[MAX_JOBS];
+  char *job_rings; /* MAX_JOBS × (out+err) × JOB_RING, allocated once at start */
 
   int draining;        /* no new commands: wait for the running ones */
   int drain_done;
@@ -351,7 +386,23 @@ static void announce_apis_json(jbuf_t *b) {
     "{\"method\":\"mkdir\",\"description\":\"create a directory\","
     "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
     "\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
-    "\"required\":[\"path\"],\"additionalProperties\":false}}]}]");
+    "\"required\":[\"path\"],\"additionalProperties\":false}}]},"
+    "{\"name\":\"job\",\"version\":\"");
+  jb_puts(b, ver);
+  jb_puts(b, "\",\"description\":\"long running processes\",\"methods\":["
+    "{\"method\":\"start\",\"description\":\"start a background process\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
+    "\"cwd\":{\"type\":\"string\"},\"timeout\":{\"type\":\"number\"}},"
+    "\"required\":[\"command\"],\"additionalProperties\":false}},"
+    "{\"method\":\"output\",\"description\":\"read output from an offset\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},"
+    "\"offset\":{\"type\":\"number\"}},\"required\":[\"id\"],\"additionalProperties\":false}},"
+    "{\"method\":\"kill\",\"description\":\"kill a job\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},"
+    "\"signal\":{\"type\":\"string\",\"enum\":[\"SIGTERM\",\"SIGKILL\"]}},"
+    "\"required\":[\"id\"],\"additionalProperties\":false}},"
+    "{\"method\":\"list\",\"description\":\"list jobs\","
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]}]");
 }
 
 static void announce_apply_rules_json(jbuf_t *b) {
@@ -2134,6 +2185,443 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
   api_fail(s, "unknown_method", "files: unknown method");
 }
 
+/* ── job: long running processes with an output ring ─────────────────── */
+
+static long long wall_ms(void) {
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static const char *job_status_name(int status) {
+  switch (status) {
+    case JOB_RUNNING: return "running";
+    case JOB_STOPPING: return "stopping";
+    case JOB_COMPLETED: return "completed";
+    case JOB_KILLED: return "killed";
+    case JOB_FAILED: return "failed";
+    default: return "unknown";
+  }
+}
+
+static void job_ring_evict(job_t *j, size_t need) {
+  size_t cap = (size_t)JOB_RING * 2;
+  while (j->ring_len + need > cap && j->ring_len >= 5) {
+    unsigned char *h = (unsigned char *)j->ring;
+    size_t sz = ((size_t)h[0] << 24) | ((size_t)h[1] << 16) | ((size_t)h[2] << 8) | h[3];
+    size_t frame = 5 + sz;
+    if (frame > j->ring_len) {
+      j->ring_len = 0;
+      j->ring_payload = 0;
+      break;
+    }
+    memmove(j->ring, j->ring + frame, j->ring_len - frame);
+    j->ring_len -= frame;
+    j->ring_payload -= sz;
+  }
+}
+
+static void job_ring_append(job_t *j, char tag, const char *data, size_t n) {
+  size_t cap = (size_t)JOB_RING * 2;
+  if (!j->ring || !n) return;
+  if (n > cap - 5) {
+    data += n - (cap - 5);
+    n = cap - 5;
+  }
+  job_ring_evict(j, 5 + n);
+  unsigned char *h = (unsigned char *)(j->ring + j->ring_len);
+  h[0] = (unsigned char)((n >> 24) & 0xff);
+  h[1] = (unsigned char)((n >> 16) & 0xff);
+  h[2] = (unsigned char)((n >> 8) & 0xff);
+  h[3] = (unsigned char)(n & 0xff);
+  h[4] = (unsigned char)tag;
+  memcpy(j->ring + j->ring_len + 5, data, n);
+  j->ring_len += 5 + n;
+  j->ring_payload += n;
+  j->total += n;
+}
+
+static void job_close_handles(job_t *j) {
+  if (j->timer_open) {
+    j->timer_open = 0;
+    uv_timer_stop(&j->timer);
+    uv_close((uv_handle_t *)&j->timer, NULL);
+  }
+  if (j->out_open) {
+    j->out_open = 0;
+    uv_close((uv_handle_t *)&j->out_pipe, NULL);
+  }
+  if (j->err_open) {
+    j->err_open = 0;
+    uv_close((uv_handle_t *)&j->err_pipe, NULL);
+  }
+  if (j->proc_open) {
+    j->proc_open = 0;
+    uv_close((uv_handle_t *)&j->proc, NULL);
+  }
+}
+
+static void job_kill(job_t *j, int sig);
+
+static void on_job_timer(uv_timer_t *timer) {
+  job_t *j = timer->data;
+  if (j->status == JOB_RUNNING) {
+    j->status = JOB_STOPPING;
+    job_kill(j, SIGKILL);
+  }
+}
+
+static void on_job_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+  (void)h;
+  (void)suggested;
+  buf->base = malloc(4096);
+  buf->len = buf->base ? 4096 : 0;
+}
+
+static void on_job_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+  job_t *j = stream->data;
+  if (nread > 0) {
+    job_ring_append(j, stream == (uv_stream_t *)&j->out_pipe ? 'o' : 'e', buf->base, (size_t)nread);
+    free(buf->base);
+    return;
+  }
+  free(buf->base);
+  if (nread < 0) {
+    uv_read_stop(stream);
+    if (stream == (uv_stream_t *)&j->out_pipe) {
+      j->out_closed = 1;
+      if (j->out_open) { j->out_open = 0; uv_close((uv_handle_t *)&j->out_pipe, NULL); }
+    } else {
+      j->err_closed = 1;
+      if (j->err_open) { j->err_open = 0; uv_close((uv_handle_t *)&j->err_pipe, NULL); }
+    }
+  }
+}
+
+static void on_job_exit(uv_process_t *proc, long exit_status, int term_signal) {
+  job_t *j = proc->data;
+  j->proc_exited = 1;
+  j->exit_code = (int)exit_status;
+  j->exit_signal = term_signal;
+  j->ended_ms = wall_ms();
+  if (j->status == JOB_STOPPING) j->status = JOB_KILLED;
+  else if (j->status != JOB_FAILED) j->status = JOB_COMPLETED;
+  if (j->timer_open) {
+    uv_timer_stop(&j->timer);
+    j->timer_open = 0;
+    uv_close((uv_handle_t *)&j->timer, NULL);
+  }
+  if (j->proc_open) {
+    j->proc_open = 0;
+    uv_close((uv_handle_t *)&j->proc, NULL);
+  }
+}
+
+static void job_kill(job_t *j, int sig) {
+  if (!j->proc_open || j->proc.pid <= 0) return;
+#ifndef _WIN32
+  kill((pid_t)(-j->proc.pid), sig);
+#else
+  uv_process_kill(&j->proc, sig);
+#endif
+}
+
+static job_t *job_find(proto_t *p, const char *id) {
+  if (!id) return NULL;
+  for (int i = 0; i < MAX_JOBS; i++) {
+    if (p->jobs[i].used && strcmp(p->jobs[i].id, id) == 0) return &p->jobs[i];
+  }
+  return NULL;
+}
+
+static int job_count_running(proto_t *p) {
+  int n = 0;
+  for (int i = 0; i < MAX_JOBS; i++) {
+    if (p->jobs[i].used && (p->jobs[i].status == JOB_RUNNING || p->jobs[i].status == JOB_STOPPING)) n++;
+  }
+  return n;
+}
+
+static job_t *job_slot_free(proto_t *p) {
+  /* a free slot, or the oldest finished one */
+  job_t *oldest = NULL;
+  for (int i = 0; i < MAX_JOBS; i++) {
+    job_t *j = &p->jobs[i];
+    if (!j->used) return j;
+    if (j->status != JOB_RUNNING && j->status != JOB_STOPPING) {
+      if (!oldest || j->ended_ms < oldest->ended_ms) oldest = j;
+    }
+  }
+  return oldest;
+}
+
+static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
+  const char *method = json_str(json_obj_get(cmd, "method"), "");
+  const jval_t *args = json_obj_get(cmd, "args");
+  if (strcmp(method, "start") == 0) {
+    const char *command = json_str(json_obj_get(args, "command"), NULL);
+    if (!command || !*command) {
+      api_fail(s, "bad_args", "command is required");
+      return;
+    }
+    if (job_count_running(p) >= MAX_JOBS) {
+      api_fail(s, "too_many_jobs", "too many background processes");
+      return;
+    }
+    job_t *j = job_slot_free(p);
+    if (!j) {
+      api_fail(s, "too_many_jobs", "no free job slot");
+      return;
+    }
+    if (j->used && j->out_open) job_close_handles(j);
+    memset(j, 0, sizeof(*j));
+    j->p = p;
+    j->used = 1;
+    j->status = JOB_RUNNING;
+    j->started_ms = wall_ms();
+    snprintf(j->command, sizeof(j->command), "%s", command);
+    snprintf(j->id, sizeof(j->id), "job-%04x%04x-%llx", (unsigned)(job_count_running(p) + 1),
+             (unsigned)(wall_ms() & 0xffff), (unsigned long long)wall_ms());
+    j->ring = p->job_rings + (size_t)(j - p->jobs) * 2 * JOB_RING;
+
+    const jval_t *sb = json_obj_get(cmd, "sandbox");
+    const char *mode = json_str(json_obj_get(sb, "mode"), "full");
+    if (!mode || !*mode) mode = "full";
+    snprintf(j->sandbox_mode, sizeof(j->sandbox_mode), "%s", mode);
+
+    const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
+    char cwd_buf[PATH_MAX];
+    if (!cwd) {
+      const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
+      if (sess && *sess) {
+        char derr[512] = "";
+        if (session_dir(p, sess, 1, cwd_buf, sizeof(cwd_buf), derr, sizeof(derr)) == 0) cwd = cwd_buf;
+      }
+    }
+
+    /* the job starts the same way as exec: /bin/sh -c, under bwrap when asked */
+    int sandboxed = strcmp(mode, "full") != 0;
+    int cap = 48;
+    char **argv = calloc((size_t)cap, sizeof(char *));
+    char *argv_owned[8];
+    int ac = 0;
+    char bwrap_cwd[PATH_MAX] = "";
+    if (!argv) {
+      api_fail(s, "internal", "out of memory");
+      return;
+    }
+    if (sandboxed) {
+      static const char *pre[] = {
+        "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-net",
+        "--proc", "/proc", "--die-with-parent"
+      };
+      for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) argv[ac++] = (char *)pre[i];
+      if (strcmp(mode, "rw") == 0) {
+        argv[ac++] = (char *)"--tmpfs";
+        argv[ac++] = (char *)"/tmp";
+        char roots[16][1024];
+        int rc2 = 0;
+        collect_roots(p, roots, 16, &rc2, 0);
+        for (int i = 0; i < rc2 && ac + 4 < cap; i++) {
+          argv[ac++] = (char *)"--bind";
+          argv[ac++] = roots[i];
+          argv[ac++] = roots[i];
+        }
+      }
+      if (cwd && *cwd) {
+        argv[ac++] = (char *)"--chdir";
+        snprintf(bwrap_cwd, sizeof(bwrap_cwd), "%s", cwd);
+        argv[ac++] = bwrap_cwd;
+      }
+      argv[ac++] = (char *)"--";
+    }
+    argv[ac++] = (char *)"/bin/sh";
+    argv[ac++] = (char *)"-c";
+    argv[ac++] = (char *)command;
+    argv[ac] = NULL;
+    (void)argv_owned;
+
+    uv_process_options_t opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.file = argv[0];
+    opts.args = argv;
+    opts.exit_cb = on_job_exit;
+    opts.flags = UV_PROCESS_DETACHED;
+    if (!sandboxed && cwd && *cwd) opts.cwd = cwd;
+
+    uv_stdio_container_t stdio[3];
+    memset(stdio, 0, sizeof(stdio));
+    stdio[0].flags = UV_IGNORE;
+    stdio[1].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+    stdio[1].data.stream = (uv_stream_t *)&j->out_pipe;
+    stdio[2].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+    stdio[2].data.stream = (uv_stream_t *)&j->err_pipe;
+    opts.stdio = stdio;
+    opts.stdio_count = 3;
+
+    uv_loop_t *loop = p->loop;
+    uv_pipe_init(loop, &j->out_pipe, 0);
+    j->out_pipe.data = j;
+    j->out_open = 1;
+    uv_pipe_init(loop, &j->err_pipe, 0);
+    j->err_pipe.data = j;
+    j->err_open = 1;
+    int rc = uv_spawn(loop, &j->proc, &opts);
+    free(argv);
+    if (rc != 0) {
+      log_warn("job %s: cannot spawn: %s", j->id, uv_strerror(rc));
+      j->status = JOB_FAILED;
+      j->ended_ms = wall_ms();
+      j->proc_exited = 1;
+      job_close_handles(j);
+      char out[128];
+      snprintf(out, sizeof(out), "{\"id\":\"%s\",\"status\":\"failed\"}", j->id);
+      api_text(s, out);
+      return;
+    }
+    j->proc.data = j;
+    j->proc_open = 1;
+    uv_read_start((uv_stream_t *)&j->out_pipe, on_job_alloc, on_job_pipe);
+    uv_read_start((uv_stream_t *)&j->err_pipe, on_job_alloc, on_job_pipe);
+    const jval_t *tv = json_obj_get(args, "timeout");
+    if (!tv) tv = json_obj_get(cmd, "timeout");
+    if (tv && tv->type == J_NUM && tv->num > 0) {
+      uv_timer_init(loop, &j->timer);
+      j->timer.data = j;
+      j->timer_open = 1;
+      uv_timer_start(&j->timer, on_job_timer, (uint64_t)(tv->num * 1000.0), 0);
+      j->timer_started = 1;
+    }
+    char out[160];
+    snprintf(out, sizeof(out), "{\"id\":\"%s\",\"status\":\"running\"}", j->id);
+    api_text(s, out);
+    return;
+  }
+
+  if (strcmp(method, "output") == 0) {
+    const char *id = json_str(json_obj_get(args, "id"), NULL);
+    job_t *j = job_find(p, id);
+    if (!j) {
+      api_fail(s, "no_such_job", "no such job");
+      return;
+    }
+    unsigned long long from = j->cursor;
+    const jval_t *ov = json_obj_get(args, "offset");
+    if (ov && ov->type == J_NUM && ov->num >= 0) from = (unsigned long long)ov->num;
+    unsigned long long base_off = j->total - j->ring_payload;
+    if (from < base_off) from = base_off;
+
+    jbuf_t out_text, err_text;
+    jb_init_arena(&out_text, &s->arena, 256);
+    jb_init_arena(&err_text, &s->arena, 256);
+    unsigned long long pos = base_off;
+    size_t i = 0;
+    while (i + 5 <= j->ring_len) {
+      unsigned char *h = (unsigned char *)(j->ring + i);
+      size_t sz = ((size_t)h[0] << 24) | ((size_t)h[1] << 16) | ((size_t)h[2] << 8) | h[3];
+      char tag = (char)h[4];
+      if (i + 5 + sz > j->ring_len) break;
+      const char *payload = j->ring + i + 5;
+      if (pos + sz > from) {
+        size_t skip = from > pos ? (size_t)(from - pos) : 0;
+        jbuf_t *dst = tag == 'o' ? &out_text : &err_text;
+        if (!dst->oom && dst->data) {
+          size_t want = sz - skip;
+          size_t room = dst->cap > dst->len + 1 ? dst->cap - dst->len - 1 : 0;
+          if (want > room) want = room;
+          memcpy(dst->data + dst->len, payload + skip, want);
+          dst->len += want;
+          dst->data[dst->len] = '\0';
+        }
+      }
+      pos += sz;
+      i += 5 + sz;
+    }
+    j->cursor = j->total;
+
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 1024);
+    jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
+    jb_puts(&t, ",\"status\":"); jb_json_str(&t, job_status_name(j->status));
+    if (j->status == JOB_COMPLETED || j->status == JOB_KILLED) {
+      if (j->exit_signal) jb_printf(&t, ",\"code\":null,\"signal\":%d", j->exit_signal);
+      else jb_printf(&t, ",\"code\":%d,\"signal\":null", j->exit_code);
+    } else {
+      jb_puts(&t, ",\"code\":null,\"signal\":null");
+    }
+    jb_printf(&t, ",\"offset\":%llu,\"dropped\":%llu", j->total, j->total - j->ring_payload);
+    long long took = (j->ended_ms ? j->ended_ms : wall_ms()) - j->started_ms;
+    jb_printf(&t, ",\"tookMs\":%lld,\"sandbox\":", took);
+    jb_json_str(&t, j->sandbox_mode[0] ? j->sandbox_mode : "none");
+    jb_puts(&t, ",\"stdout\":");
+    jb_json_str(&t, out_text.data ? out_text.data : "");
+    jb_puts(&t, ",\"stderr\":");
+    jb_json_str(&t, err_text.data ? err_text.data : "");
+    jb_puts(&t, "}");
+    if (t.oom) api_fail(s, "internal", "arena exhausted");
+    else api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "kill") == 0) {
+    const char *id = json_str(json_obj_get(args, "id"), NULL);
+    job_t *j = job_find(p, id);
+    if (!j) {
+      api_fail(s, "no_such_job", "no such job");
+      return;
+    }
+    if (j->status != JOB_RUNNING && j->status != JOB_STOPPING) {
+      jbuf_t t;
+      jb_init_arena(&t, &s->arena, 256);
+      jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
+      jb_puts(&t, ",\"status\":"); jb_json_str(&t, job_status_name(j->status));
+      jb_puts(&t, ",\"changed\":false}");
+      api_text(s, t.data ? t.data : "{}");
+      return;
+    }
+    const char *sig_name = json_str(json_obj_get(args, "signal"), "SIGTERM");
+    int sig = strcmp(sig_name, "SIGKILL") == 0 ? SIGKILL : SIGTERM;
+    j->status = JOB_STOPPING;
+    job_kill(j, sig);
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 256);
+    jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
+    jb_puts(&t, ",\"status\":\"stopping\",\"signal\":"); jb_json_str(&t, sig_name);
+    jb_puts(&t, "}");
+    api_text(s, t.data ? t.data : "{}");
+    return;
+  }
+
+  if (strcmp(method, "list") == 0) {
+    jbuf_t t;
+    jb_init_arena(&t, &s->arena, 1024);
+    jb_puts(&t, "{\"jobs\":[");
+    int first = 1;
+    for (int i = 0; i < MAX_JOBS; i++) {
+      job_t *j = &p->jobs[i];
+      if (!j->used) continue;
+      if (!first) jb_puts(&t, ",");
+      first = 0;
+      jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
+      jb_puts(&t, ",\"status\":"); jb_json_str(&t, job_status_name(j->status));
+      if (j->status == JOB_COMPLETED || j->status == JOB_KILLED) jb_printf(&t, ",\"code\":%d", j->exit_code);
+      else jb_puts(&t, ",\"code\":null");
+      jb_puts(&t, ",\"command\":");
+      jb_json_str(&t, j->command);
+      jb_puts(&t, ",\"sandbox\":");
+      jb_json_str(&t, j->sandbox_mode[0] ? j->sandbox_mode : "none");
+      jb_printf(&t, ",\"bytes\":%llu,\"tookMs\":%lld}", j->total,
+                (j->ended_ms ? j->ended_ms : wall_ms()) - j->started_ms);
+    }
+    jb_puts(&t, "]}");
+    if (t.oom) api_fail(s, "internal", "arena exhausted");
+    else api_text(s, t.data);
+    return;
+  }
+
+  api_fail(s, "unknown_method", "job: unknown method");
+}
+
 static void slot_start_command(slot_t *s, const jval_t *cmd) {
   proto_t *p = s->p;
   arena_reset(&s->arena);
@@ -2233,6 +2721,10 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   }
   if (strcmp(api_name, "files") == 0) {
     handle_files(p, s, cmd);
+    return;
+  }
+  if (strcmp(api_name, "job") == 0) {
+    handle_job(p, s, cmd);
     return;
   }
   if (strcmp(api_name, "shell") != 0 || strcmp(method, "exec") != 0) {
@@ -2576,6 +3068,14 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
       return -1;
     }
   }
+  p->job_rings = calloc((size_t)MAX_JOBS * 2 * JOB_RING, 1);
+  if (!p->job_rings) {
+    snprintf(err, errsz, "cannot allocate job rings");
+    free(p->slots);
+    arena_destroy(&p->scratch);
+    free(p);
+    return -1;
+  }
   if (curlu_init(&p->net, loop, slots + 4, RESPONSE_BYTES, err, errsz) != 0) {
     free(p);
     return -1;
@@ -2609,6 +3109,7 @@ void proto_final_free(proto_t *p) {
     free(p->slots);
   }
   arena_destroy(&p->scratch);
+  free(p->job_rings);
   free(p);
 }
 
@@ -2635,5 +3136,12 @@ void proto_stop(proto_t *p) {
        and kill(0, ...) would hit the whole process group */
     if (s->proc_open && !s->proc_exited) slot_kill(s, SIGKILL);
     if (s->state == SLOT_RUNNING) slot_close_handles(s);
+  }
+  for (int i = 0; i < MAX_JOBS; i++) {
+    job_t *j = &p->jobs[i];
+    if (j->used && j->status == JOB_RUNNING) {
+      j->status = JOB_STOPPING;
+      job_kill(j, SIGTERM);
+    }
   }
 }

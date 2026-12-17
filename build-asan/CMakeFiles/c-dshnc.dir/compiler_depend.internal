@@ -1101,6 +1101,7 @@ CMakeFiles/c-dshnc.dir/src/proto.c.o
  /home/dsh/work/ai/src/c-dshnc/src/json.h
  /home/dsh/work/ai/src/c-dshnc/src/log.h
  /home/dsh/work/ai/src/c-dshnc/src/proto.h
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.h
  /usr/include/alloca.h
  /usr/include/arpa/inet.h
  /usr/include/asm-generic/bitsperlong.h
@@ -1478,6 +1479,34 @@ CMakeFiles/c-dshnc.dir/src/rpc.c.o
  /usr/lib/linux/uapi/x86/asm/socket.h
  /usr/lib/linux/uapi/x86/asm/sockios.h
 
+CMakeFiles/c-dshnc.dir/src/sha256.c.o
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.c
+ /home/dsh/work/ai/src/c-dshnc/src/sha256.h
+ /usr/include/features-time64.h
+ /usr/include/features.h
+ /usr/include/stdc-predef.h
+ /usr/include/stdint.h
+ /usr/include/string.h
+ /usr/include/strings.h
+ /usr/include/x86_64-linux-gnu/bits/libc-header-start.h
+ /usr/include/x86_64-linux-gnu/bits/long-double.h
+ /usr/include/x86_64-linux-gnu/bits/stdint-intn.h
+ /usr/include/x86_64-linux-gnu/bits/stdint-least.h
+ /usr/include/x86_64-linux-gnu/bits/stdint-uintn.h
+ /usr/include/x86_64-linux-gnu/bits/time64.h
+ /usr/include/x86_64-linux-gnu/bits/timesize.h
+ /usr/include/x86_64-linux-gnu/bits/types.h
+ /usr/include/x86_64-linux-gnu/bits/types/__locale_t.h
+ /usr/include/x86_64-linux-gnu/bits/types/locale_t.h
+ /usr/include/x86_64-linux-gnu/bits/typesizes.h
+ /usr/include/x86_64-linux-gnu/bits/wchar.h
+ /usr/include/x86_64-linux-gnu/bits/wordsize.h
+ /usr/include/x86_64-linux-gnu/gnu/stubs-64.h
+ /usr/include/x86_64-linux-gnu/gnu/stubs.h
+ /usr/include/x86_64-linux-gnu/sys/cdefs.h
+ /usr/lib/gcc/x86_64-linux-gnu/14/include/stddef.h
+ /usr/lib/gcc/x86_64-linux-gnu/14/include/stdint.h
+
 c-dshnc
  /lib/x86_64-linux-gnu/libbrotlicommon.so.1
  /lib/x86_64-linux-gnu/libbrotlidec.so.1
@@ -1542,4 +1571,5 @@ c-dshnc
  /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles/c-dshnc.dir/src/optparse_impl.c.o
  /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles/c-dshnc.dir/src/proto.c.o
  /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles/c-dshnc.dir/src/rpc.c.o
+ /home/dsh/work/ai/src/c-dshnc/build-asan/CMakeFiles/c-dshnc.dir/src/sha256.c.o
 

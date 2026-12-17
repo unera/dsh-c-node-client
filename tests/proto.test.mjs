@@ -1137,3 +1137,59 @@ test('files: write, read, edit, list, stat and path denial', async (t) => {
   assert.strictEqual(JSON.parse(shaEmpty.results[0].text).sha256,
     'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
 })
+
+
+test('job: start, read output by offset, kill and list', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const jid = fake.apiId('job')
+
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: jid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  const start = await call(401, 'start', { command: 'printf hello; sleep 0.3; printf world; printf oops >&2' })
+  assert.strictEqual(start.ok, true)
+  const sj = JSON.parse(start.results[0].text)
+  assert.strictEqual(sj.status, 'running')
+  const id = sj.id
+  assert.ok(id.startsWith('job-'))
+
+  // read while it runs
+  await sleep(150)
+  const o1 = JSON.parse((await call(402, 'output', { id })).results[0].text)
+  assert.strictEqual(o1.status, 'running')
+  assert.match(o1.stdout, /hello/)
+  const off1 = o1.offset
+
+  // waiting for the end and reading from the offset: only the new part
+  await sleep(400)
+  const o2 = JSON.parse((await call(403, 'output', { id, offset: off1 })).results[0].text)
+  assert.strictEqual(o2.status, 'completed')
+  assert.strictEqual(o2.stdout, 'world')
+  assert.match(o2.stderr, /oops/)
+  assert.strictEqual(o2.code, 0)
+  assert.strictEqual(typeof o2.tookMs, 'number')
+  assert.match(o2.sandbox, /full/)
+
+  const list = JSON.parse((await call(404, 'list', {})).results[0].text)
+  assert.ok(list.jobs.some((j) => j.id === id && j.status === 'completed'))
+
+  // a job that ignores nothing gets SIGTERM and becomes killed
+  const started = JSON.parse((await call(405, 'start', { command: 'sleep 5' })).results[0].text)
+  const killed = JSON.parse((await call(406, 'kill', { id: started.id, signal: 'SIGTERM' })).results[0].text)
+  assert.strictEqual(killed.status, 'stopping')
+  await sleep(300)
+  const o3 = JSON.parse((await call(407, 'output', { id: started.id })).results[0].text)
+  assert.strictEqual(o3.status, 'killed')
+  const nope = await call(408, 'output', { id: 'job-nope' })
+  assert.strictEqual(nope.code, 'no_such_job')
+})

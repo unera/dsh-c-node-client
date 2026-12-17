@@ -37,6 +37,8 @@ a `state` frame), never recomputed by the client.
   are kept in `<home>/c-dshnc.sessions`;
 - `files`: `read`, `write`, `edit`, `list`, `stat`, `mkdir` inside the allowed
   roots; atomic writes, `ifVersion` staleness check, `ambiguous_edit`;
+- `job`: `start`, `output` (one ring per job for both streams, absolute offsets),
+  `kill`, `list`; `MAX_JOBS=8`, ring 128 KiB each, allocated once at start;
 - every announced api carries the client's own version `c-dshnc-<version>`, so
   the server never merges it with the JS client's contract;
 - every result carries `now` (node clock) for the `timing` rule;
@@ -52,9 +54,9 @@ a `state` frame), never recomputed by the client.
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
   local GUI uses.
 
-Not yet: `job`, file transfer (`pipeFromDevice`/`pipeToDevice`,
-`copyFromDevice`/`copyToDevice`), `files.sha256`, `/v1/events`, `/v1/naming`,
-and the local GUI itself.
+Not yet: file transfer (`pipeFromDevice`/`pipeToDevice`,
+`copyFromDevice`/`copyToDevice`), `/v1/events`, `/v1/naming`, portability
+(macOS/Windows), and the local GUI itself (later).
 
 Test-only methods (`test.*`) are always compiled in and are enabled at runtime by
 `--test-api` or `CDSHNC_TEST_API=1`; without the flag they answer
