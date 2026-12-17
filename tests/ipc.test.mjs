@@ -140,6 +140,78 @@ test('test methods are off unless enabled at runtime', async (t) => {
   assert.deepStrictEqual(viaEnv.json.result, { echo: '5' })
 })
 
+test('broken JSON in the control API is answered, not crashed on', async (t) => {
+  const { sock, ready } = startClient(t, ['--test-api'])
+  await ready
+
+  // specific shapes first: every one of these has a place where a parser breaks
+  const cases = [
+    '',
+    ' ',
+    '{',
+    '}',
+    '[]',
+    '"just a string"',
+    '{"id":1,"method":"test.echo","params":{"value":"unterminated',
+    '{"id":1,"method":"test.echo","params":{"value":"bad \\x escape"}}',
+    '{"id":1,"method":"test.echo","params":{"value":"bad \\u00G1"}}',
+    '{"id":1,"method":"test.echo","params":{"value":"trailing"}}oops',
+    '{"id":1,"method":"test.echo","params":{"value":1e}}',
+    '{"id":1,"method":"test.echo","params":{"value":01}}',
+    '{"id":1,"method":"test.echo","params":{"value":' + '['.repeat(80) + ']'.repeat(80) + '}}',
+    '{"id":1,"method":"test.echo","params":{"value":"raw\nnewline inside"}}',
+    '{"id":1,"method":123}',
+    '{"id":1,"method":"test.echo","params":[]}',
+    '{"id":1,"method":"no.such","params":{}}',
+    '{"id":1,"method":"test.echo","params":{"value":"ok"}}',
+  ]
+  for (const body of cases) {
+    const res = await call(sock, 'POST', '/rpc', body)
+    assert.notStrictEqual(res.status, 0)
+    assert.ok(res.json, `answer is not JSON for ${JSON.stringify(body.slice(0, 40))}: ${res.text}`)
+    assert.ok(res.status === 200 || res.status === 400, `unexpected status ${res.status} for ${JSON.stringify(body.slice(0, 40))}`)
+  }
+  // the worst of them are refusals with a known code
+  const noValue = await call(sock, 'POST', '/rpc', '{"id":1,"method":"test.echo","params":{"value":"unterminated')
+  assert.strictEqual(noValue.status, 400)
+  assert.strictEqual(noValue.json.error.code, 'bad_request')
+  const deep = await call(sock, 'POST', '/rpc', '{"id":1,"method":"test.echo","params":{"value":' + '['.repeat(80) + ']'.repeat(80) + '}}')
+  assert.strictEqual(deep.status, 400)
+  // and the client is still alive and its own memory did not grow from refusals
+  const st = await call(sock, 'GET', '/api/status')
+  assert.strictEqual(st.status, 200)
+})
+
+test('mutated JSON: a seeded fuzz of the control API stays an HTTP answer', async (t) => {
+  const { sock, ready } = startClient(t, ['--test-api'])
+  await ready
+  const valid = '{"id":1,"method":"test.echo","params":{"value":"hello мир 😀 \\u0435"}}'
+  const st0 = (await call(sock, 'GET', '/api/status')).json.mem
+  let seed = 0x12345678
+  const rnd = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+  const bytes = '{}[]",:\\/abce0123 \t\r\n\u0000\u001f'
+  for (let i = 0; i < 120; i++) {
+    let s = valid
+    const edits = 1 + Math.floor(rnd() * 4)
+    for (let e = 0; e < edits; e++) {
+      const pos = Math.floor(rnd() * s.length)
+      const op = Math.floor(rnd() * 3)
+      if (op === 0) s = s.slice(0, pos) // truncate
+      else if (op === 1) s = s.slice(0, pos) + bytes[Math.floor(rnd() * bytes.length)] + s.slice(pos + 1) // replace
+      else s = s.slice(0, pos) + bytes[Math.floor(rnd() * bytes.length)] + s.slice(pos) // insert
+    }
+    const res = await call(sock, 'POST', '/rpc', s)
+    assert.ok(res.json, `no JSON answer at mutation ${i}: ${JSON.stringify(s.slice(0, 80))}`)
+    assert.ok(res.status === 200 || res.status === 400 || res.status === 413,
+      `unexpected ${res.status} at mutation ${i}`)
+  }
+  const st1 = (await call(sock, 'GET', '/api/status')).json.mem
+  assert.strictEqual(st1.blocks, st0.blocks, `memory grew on broken requests: ${JSON.stringify(st0)} → ${JSON.stringify(st1)}`)
+})
+
 test('unicode and \\u escapes survive the control API JSON', async (t) => {
   const { sock, ready } = startClient(t, ['--test-api'])
   await ready

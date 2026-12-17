@@ -102,6 +102,12 @@ class FakeNode {
       })
     }
     if (req.method === 'GET' && url.pathname === '/dsh-nodes/v1/commands') {
+      if (this.brokenFetchOnce) {
+        this.brokenFetchOnce = false
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': 7 })
+        res.end('{broken')
+        return
+      }
       if (this.fetchEpochMismatch) {
         this.fetchEpochMismatch = false
         return json(409, { code: 'epoch-mismatch', message: 'stale epoch' })
@@ -491,6 +497,57 @@ test('unicode output of a command arrives intact', async (t) => {
   fake.pushState()
   const res2 = await r2
   assert.strictEqual(res2.results[0].text, 'тест-аргумент')
+})
+
+test('malformed frames and a broken server answer do not kill the loop', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const brokenFrames = [
+    '',
+    '{',
+    'null',
+    '[]',
+    '"a string"',
+    '{bad',
+    '{"t":"state","epoch":"x"',
+    '{"t":123}',
+    '{"t":"state","epoch":"5","max_commandno":"x"}',
+    '{"t":"unknown"}',
+    '{"t":"pong","no":"not-a-number"}',
+    '{"t":"state","epoch":' + '['.repeat(80) + ']'.repeat(80) + '}',
+    '{"t":"state","epoch":5,"max_commandno":1e999}',
+  ]
+  for (const frame of brokenFrames) fake.ws.send(frame)
+
+  // a valid frame still wakes the client: the loop survived all of the above
+  const fetchesBefore = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+  fake.pushState()
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length > fetchesBefore, 'fetch after garbage')
+  const st = await status(home.sock)
+  assert.strictEqual(st.wsConnected, true)
+
+  // a broken HTTP answer is retried, not fatal
+  fake.brokenFetchOnce = true
+  const f2 = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length
+  fake.pushState()
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length > f2, 'broken fetch')
+  await waitFor(() => fake.requests.filter((r) => r.path === '/dsh-nodes/v1/commands').length >= f2 + 2, 'retry after broken answer', 4000)
+
+  // and a normal command still runs after all that
+  const r = fake.waitResult(98)
+  fake.queue.push({
+    seq: 98, api: 1, method: 'exec',
+    args: { command: 'printf alive' }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 98
+  fake.pushState()
+  const res = await r
+  assert.strictEqual(res.results[0].text, 'alive')
 })
 
 test('own memory does not grow over repeated exchanges', async (t) => {
