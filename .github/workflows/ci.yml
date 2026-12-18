@@ -43,45 +43,32 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - uses: actions/checkout@v4
-      - name: locate vcpkg
-        run: |
-          $root = $env:VCPKG_ROOT
-          if (-not $root) { $root = $env:VCPKG_INSTALLATION_ROOT }
-          if (-not $root) { $root = "C:\vcpkg" }
-          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          Write-Host "vcpkg root: $root"
-          & "$root\vcpkg.exe" version
-      - name: cache vcpkg
-        uses: actions/cache@v4
+      - uses: msys2/setup-msys2@v2
         with:
-          path: ${{ env.VCPKG_ROOT }}/installed
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
-      - name: vcpkg install
-        run: '& "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows-static'
-      - name: configure
-        run: >-
-          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
-          -DVCPKG_TARGET_TRIPLET=x64-windows-static
-      - name: pp debug
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkg-config
+            mingw-w64-x86_64-libuv
+            mingw-w64-x86_64-libyaml
+            mingw-w64-x86_64-curl
+      - name: configure and build
+        shell: msys2 {0}
         run: |
-          Write-Host "--- vcpkg uv.h top ---"
-          Get-Content build\vcpkg_installed\x64-windows-static\include\uv.h -TotalCount 90
-          $vcvars = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
-          cmd /c "`"$vcvars`" >nul && cl /nologo /P /I src /I third_party /I build\vcpkg_installed\x64-windows-static\include /Tc src\main.c"
-          $lines = Get-Content main.i
-          Write-Host "--- 186600..186700 ---"
-          for ($i=186600; $i -le 186700; $i++) { "${i}: $($lines[$i-1])" }
-          Write-Host "--- grep uv_loop_t lines ---"
-          Select-String -Path main.i -Pattern "uv_loop_t" | Select-Object -First 8 | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
-      - name: build
-        run: cmake --build build --config Release -j
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static"
+          cmake --build build
+      - name: collect
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist
+          cp build/c-dshnc.exe dist/
+          ldd build/c-dshnc.exe | grep -i "mingw" || true
       - uses: actions/upload-artifact@v4
         with:
           name: c-dshnc-windows-x64
-          path: build/Release/c-dshnc.exe
+          path: dist/
