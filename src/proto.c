@@ -548,33 +548,11 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
       schedule_retry(p, 0);
       return;
     }
-    /* The server names the number it already knows in the message: jump straight
-       past it instead of climbing one by one (the JS client keeps its counter in
-       its own store, so switching between the two leaves ours behind). */
+    /* client-epoch-stale: this connection is older than one the server already
+       knows. Every announce is a new connection, so the next one raises our
+       counter and will pass. */
     if (code && strcmp(code, "client-epoch-stale") == 0) {
-      long known = 0;
-      if (message) {
-        const char *q = message;
-        while (*q) {
-          if (*q >= '0' && *q <= '9') {
-            char *end = NULL;
-            long v = strtol(q, &end, 10);
-            if (v > known) known = v;
-            q = end;
-          } else {
-            q++;
-          }
-        }
-      }
-      if (known > p->app->client_epoch) {
-        log_info("announce: jumping client_epoch %ld -> %ld (server knows %ld)",
-                 p->app->client_epoch, known, known);
-        p->app->client_epoch = known;
-        state_save(p);
-        schedule_retry(p, 0);
-        return;
-      }
-      schedule_retry(p, 50);
+      schedule_retry(p, 0);
       return;
     }
     p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
@@ -3918,23 +3896,12 @@ static void state_load(proto_t *p) {
     long v = strtol(ce + 14, NULL, 10);
     if (v > 0) p->app->client_epoch = v;
   }
-  const char *ep = strstr(buf, "\"epoch\":");
-  if (ep) {
-    const char *v = ep + 8;
-    while (*v == ' ') v++;
-    if (strncmp(v, "null", 4) != 0) {
-      long e = strtol(v, NULL, 10);
-      p->app->epoch_known = 1;
-      p->app->epoch = e;
-    }
-  }
   const char *nd = strstr(buf, "\"nodeId\":");
   if (nd) {
     long v = strtol(nd + 9, NULL, 10);
     if (v > 0) p->app->node_id = v;
   }
-  log_debug("state: loaded client_epoch=%ld epoch_known=%d node=%ld", p->app->client_epoch,
-            p->app->epoch_known, p->app->node_id);
+  log_debug("state: loaded client_epoch=%ld node=%ld", p->app->client_epoch, p->app->node_id);
 }
 
 static void state_save(proto_t *p) {
@@ -3952,8 +3919,8 @@ static void state_save(proto_t *p) {
   jb_puts(&line, "{\"server\":");
   jb_json_str(&line, p->app->cfg.server);
   jb_printf(&line, ",\"clientEpoch\":%ld,", p->app->client_epoch);
-  if (p->app->epoch_known) jb_printf(&line, "\"epoch\":%ld,", p->app->epoch);
-  else jb_puts(&line, "\"epoch\":null,");
+  /* the server generation is deliberately NOT persisted: a new process starts
+     with a fresh connect (epoch: null), in-flight commands are closed by the server */
   jb_printf(&line, "\"nodeId\":%ld}\n", p->app->node_id);
   if (line.data) fwrite(line.data, 1, line.len, f);
   jb_free(&line);
