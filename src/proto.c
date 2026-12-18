@@ -645,7 +645,8 @@ static void ws_on_open(void *ud) {
   proto_t *p = ud;
   if (p->stopped) return;
   p->app->ws_connected = 1;
-  log_info("ws: connected");
+  log_info("connected: node=%ld epoch=%ld client_epoch=%ld server=%s",
+           p->app->node_id, p->app->epoch, p->app->client_epoch, p->app->cfg.server);
   note_seen(p);
   send_state(p);
   p->wake_pending = 1;
