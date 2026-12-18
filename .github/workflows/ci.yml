@@ -68,6 +68,12 @@ jobs:
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
           -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - name: pp debug
+        run: |
+          $vcvars = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" >nul && cl /nologo /P /I src /I third_party /I build\vcpkg_installed\x64-windows-static\include src\main.c /Fi build\main.i"
+          Write-Host "--- uv_loop_t occurrences ---"
+          Select-String -Path build\main.i -Pattern "uv_loop_t|http_server_start" | Select-Object -First 8 | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
       - name: build
         run: cmake --build build --config Release -j
       - uses: actions/upload-artifact@v4
