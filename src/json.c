@@ -1,4 +1,5 @@
 #include "json.h"
+#include <float.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -325,7 +326,7 @@ static jval_t *parse_value(json_ctx_t *c, int depth) {
       c->err = "bad number";
       return NULL;
     }
-    if (num != num || num == (double)1.0 / 0.0 || num == (double)-1.0 / 0.0) {
+    if (!(num >= -DBL_MAX && num <= DBL_MAX)) {
       c->err = "number out of range";
       return NULL;
     }

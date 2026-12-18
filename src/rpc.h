@@ -13,6 +13,8 @@
 #include "app.h"
 #include "http.h"
 
+typedef struct http_conn http_conn_t;
+
 typedef struct rpc_reply_id {
   int has;
   int is_num;
