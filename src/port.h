@@ -19,7 +19,10 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <sys/types.h>
+#ifndef __MINGW32__
 typedef unsigned int mode_t;
+#endif
 #ifndef SIGKILL
 #define SIGKILL 9
 #endif

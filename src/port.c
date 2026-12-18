@@ -10,6 +10,7 @@
 #endif
 #include <winsock2.h>
 #include <io.h>
+#include <direct.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <windows.h>
