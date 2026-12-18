@@ -68,6 +68,10 @@ jobs:
           cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
           -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
           -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - name: debug includes
+        run: |
+          Select-String -Path build\c-dshnc.vcxproj -Pattern "AdditionalIncludeDirectories" | Select-Object -First 1 | ForEach-Object { $_.Line.Trim() }
+          & "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
       - name: build
         run: cmake --build build --config Release -j
       - uses: actions/upload-artifact@v4
