@@ -57,6 +57,7 @@ jobs:
             mingw-w64-x86_64-libuv
             mingw-w64-x86_64-libyaml
             mingw-w64-x86_64-curl
+            git
       - name: build static libyaml
         shell: msys2 {0}
         run: |
