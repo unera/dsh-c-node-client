@@ -7,6 +7,7 @@
  * Request bodies are NOT copied: the caller's buffer must stay alive until the
  * callback returns (an arena or a static string — both are fine).
  */
+#include "port.h"
 #include "curl_uv.h"
 
 #include <errno.h>
