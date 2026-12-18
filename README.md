@@ -151,7 +151,7 @@ CI builds Linux, macOS and Windows binaries and uploads them as workflow
 artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64); a
 tag `v*` publishes them as GitHub release assets
 (https://github.com/unera/dsh-c-node-client/releases). The Windows build is a
-MinGW one and ships the DLLs it needs next to the exe; it runs commands through
+static MinGW one (a single exe, only system DLLs); it runs commands through
 PowerShell, has no sandbox (only mode `full`), and its control API defaults to
 loopback TCP. macOS has no sandbox without `bwrap` (mode `full` works).
 

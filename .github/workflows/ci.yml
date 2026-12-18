@@ -79,11 +79,6 @@ jobs:
         run: |
           mkdir -p dist
           cp build/c-dshnc.exe dist/
-          file build/c-dshnc.exe || true
-          ldd build/c-dshnc.exe || true
-          for dll in $(ldd build/c-dshnc.exe 2>/dev/null | grep '/mingw64/' | awk '{print $3}'); do
-            cp "$dll" dist/
-          done
           ls -l dist/
       - uses: actions/upload-artifact@v4
         with:
@@ -100,11 +95,13 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: dist
-      - name: list
-        run: find dist -type f -exec ls -l {} \;
+      - name: name assets
+        run: |
+          mkdir -p out
+          cp dist/c-dshnc-linux-x64/c-dshnc out/c-dshnc-linux-x64
+          cp dist/c-dshnc-macos-arm64/c-dshnc out/c-dshnc-macos-arm64
+          cp dist/c-dshnc-windows-x64/c-dshnc.exe out/c-dshnc-windows-x64.exe
+          ls -l out/
       - uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/c-dshnc-linux-x64/c-dshnc
-            dist/c-dshnc-macos-arm64/c-dshnc
-            dist/c-dshnc-windows-x64/*
+          files: out/*
