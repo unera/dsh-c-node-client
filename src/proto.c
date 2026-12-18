@@ -548,9 +548,32 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
       schedule_retry(p, 0);
       return;
     }
-    /* client-epoch-stale is expected once after a downgrade: retry, but with a
-       backoff so a proxy that answers 409 to everything cannot hot-loop */
+    /* The server names the number it already knows in the message: jump straight
+       past it instead of climbing one by one (the JS client keeps its counter in
+       its own store, so switching between the two leaves ours behind). */
     if (code && strcmp(code, "client-epoch-stale") == 0) {
+      long known = 0;
+      if (message) {
+        const char *q = message;
+        while (*q) {
+          if (*q >= '0' && *q <= '9') {
+            char *end = NULL;
+            long v = strtol(q, &end, 10);
+            if (v > known) known = v;
+            q = end;
+          } else {
+            q++;
+          }
+        }
+      }
+      if (known > p->app->client_epoch) {
+        log_info("announce: jumping client_epoch %ld -> %ld (server knows %ld)",
+                 p->app->client_epoch, known, known);
+        p->app->client_epoch = known;
+        state_save(p);
+        schedule_retry(p, 0);
+        return;
+      }
       schedule_retry(p, 50);
       return;
     }

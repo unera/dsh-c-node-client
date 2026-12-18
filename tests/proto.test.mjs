@@ -97,6 +97,13 @@ class FakeNode {
       return json(401, { code: 'unauthorized', message: 'no node token' })
     }
     if (req.method === 'PUT' && url.pathname === '/dsh-nodes/v1/announce') {
+      if (this.clientEpoch != null && typeof entry.body?.client_epoch === 'number' &&
+          entry.body.client_epoch < this.clientEpoch) {
+        return json(409, {
+          code: 'client-epoch-stale',
+          message: `поколение клиента ${entry.body.client_epoch} старше известного ${this.clientEpoch}: это старый экземпляр узла`,
+        })
+      }
       if (this.announceEpochMismatch) {
         this.announceEpochMismatch = false
         return json(409, { code: 'epoch-mismatch', message: 'stale epoch' })
@@ -1640,4 +1647,19 @@ test('pipe timeoutMs is honoured in milliseconds', async (t) => {
   assert.strictEqual(res.ok, false)
   assert.strictEqual(res.code, 'timeout')
   assert.ok(Date.now() - started < 2500, 'timeoutMs 300 must fire quickly')
+})
+
+
+test('a stale client_epoch jumps straight to the number the server knows', async (t) => {
+  const fake = await new FakeNode().start(t)
+  fake.clientEpoch = 702
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const announces = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce')
+  assert.ok(announces.length <= 3, `expected a jump, got ${announces.length} announces`)
+  const last = announces.at(-1).body
+  assert.ok(last.client_epoch > 702, `client_epoch should pass the known one, got ${last.client_epoch}`)
 })
