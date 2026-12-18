@@ -33,6 +33,7 @@ typedef struct config {
   char max[16];
   char base[16];
   char approver[32];
+  long approver_node_id;
   int approval_enabled;        /* ask.local.enabled */
   char approval_command[1024];  /* ask.local.tool.command */
   int approval_ttl_seconds;    /* approvalTtlSeconds, default 86400 */

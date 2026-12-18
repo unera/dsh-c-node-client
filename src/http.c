@@ -153,6 +153,8 @@ static int parse_request(const char *buf, size_t len, parsed_t *out, int *too_la
     char *e = NULL;
     unsigned long v = strtoul(cl, &e, 10);
     if (e == cl) return -1;
+    while (*e == ' ' || *e == '\t') e++;
+    if (*e != '\0') return -1;
     out->content_length = (size_t)v;
     if (out->content_length > CONN_ARENA / 2) {
       *too_large = 1;

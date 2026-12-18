@@ -112,6 +112,11 @@ static const char *scan_string(const char *q, size_t *out_len, const char **err)
             }
           }
         }
+        if (cp == 0) {
+          *err = "\\u0000 is not supported in a C string";
+          return NULL;
+        }
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD; /* unpaired surrogate */
         len += utf8_len(cp);
         break;
       }
@@ -169,6 +174,7 @@ static char *parse_string(json_ctx_t *c) {
             q += 6;
           }
         }
+        if (cp >= 0xD800 && cp <= 0xDFFF) cp = 0xFFFD;
         w = utf8_put(w, cp);
         break;
       }
@@ -193,27 +199,28 @@ static jval_t *new_val(json_ctx_t *c, jtype_t type) {
 static jval_t *parse_value(json_ctx_t *c, int depth);
 
 static int push_item(json_ctx_t *c, jval_t *v, char *key, jval_t *item) {
-  jval_t **nitems = arena_alloc(c->a, sizeof(*nitems) * (v->count + 1));
-  char **nkeys = NULL;
-  if (!nitems) {
-    c->err = "arena is full";
-    return 0;
-  }
-  if (v->type == J_OBJ) {
-    nkeys = arena_alloc(c->a, sizeof(*nkeys) * (v->count + 1));
-    if (!nkeys) {
+  if (v->count >= v->cap) {
+    size_t newcap = v->cap ? v->cap * 2 : 8;
+    jval_t **nitems = arena_alloc(c->a, sizeof(*nitems) * newcap);
+    if (!nitems) {
       c->err = "arena is full";
       return 0;
     }
+    for (size_t i = 0; i < v->count; i++) nitems[i] = v->items[i];
+    v->items = nitems;
+    if (v->type == J_OBJ) {
+      char **nkeys = arena_alloc(c->a, sizeof(*nkeys) * newcap);
+      if (!nkeys) {
+        c->err = "arena is full";
+        return 0;
+      }
+      for (size_t i = 0; i < v->count; i++) nkeys[i] = v->keys[i];
+      v->keys = nkeys;
+    }
+    v->cap = newcap;
   }
-  for (size_t i = 0; i < v->count; i++) {
-    nitems[i] = v->items[i];
-    if (nkeys) nkeys[i] = v->keys[i];
-  }
-  nitems[v->count] = item;
-  if (nkeys) nkeys[v->count] = key;
-  v->items = nitems;
-  if (nkeys) v->keys = nkeys;
+  v->items[v->count] = item;
+  if (v->type == J_OBJ) v->keys[v->count] = key;
   v->count++;
   return 1;
 }
@@ -315,6 +322,17 @@ static jval_t *parse_value(json_ctx_t *c, int depth) {
     char *end = NULL;
     double num = strtod(c->p, &end);
     if (end == c->p) {
+      c->err = "bad number";
+      return NULL;
+    }
+    if (num != num || num == (double)1.0 / 0.0 || num == (double)-1.0 / 0.0) {
+      c->err = "number out of range";
+      return NULL;
+    }
+    /* JSON numbers end at a delimiter: "-inf", "0x10", "1." are not JSON */
+    char after = *end;
+    if (after && after != ' ' && after != '\t' && after != '\n' && after != '\r' &&
+        after != ',' && after != ']' && after != '}' && after != ':') {
       c->err = "bad number";
       return NULL;
     }

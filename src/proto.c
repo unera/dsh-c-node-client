@@ -50,7 +50,7 @@ static const char OOM_RESULT[] =
 typedef struct proto proto_t;
 
 #define MAX_JOBS 8
-#define JOB_RING (64 * 1024)
+#define JOB_RING (128 * 1024)
 
 enum { JOB_FREE = 0, JOB_RUNNING, JOB_STOPPING, JOB_COMPLETED, JOB_KILLED, JOB_FAILED };
 
@@ -232,6 +232,7 @@ static void slot_close_handles(slot_t *s);
 static void state_save(proto_t *p);
 static void state_load(proto_t *p);
 static void slot_answer_static(slot_t *s, const char *body);
+static void slot_kill(slot_t *s, int sig);
 static int canonical_path(const char *input, char *out, size_t sz);
 static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, int allow_root);
 
@@ -602,9 +603,14 @@ static void do_announce(proto_t *p) {
   jb_json_str(&b, p->app->cfg.max);
   jb_puts(&b, ",\"base\":");
   jb_json_str(&b, p->app->cfg.base);
-  jb_printf(&b, ",\"allowEscalation\":%s", strcmp(p->app->cfg.approver, "none") != 0 ? "true" : "false");
+  const char *approver = p->app->cfg.approver;
+  int ask_enabled = strcmp(approver, "local") == 0 || strcmp(approver, "server") == 0 ||
+                    strcmp(approver, "dsh-node") == 0;
+  jb_printf(&b, ",\"allowEscalation\":%s", ask_enabled ? "true" : "false");
   jb_puts(&b, ",\"approver\":");
-  jb_json_str(&b, p->app->cfg.approver);
+  jb_json_str(&b, approver);
+  if (p->app->cfg.approver_node_id > 0) jb_printf(&b, ",\"approverNodeId\":%ld", p->app->cfg.approver_node_id);
+  else jb_puts(&b, ",\"approverNodeId\":null");
   jb_puts(&b, ",\"platform\":\"c-dshnc\",\"clientVersion\":\"c-dshnc-" CDSHNC_VERSION "\"");
   long uptime = (long)(time(NULL) - p->app->started);
   if (uptime < 0) uptime = 0;
@@ -734,6 +740,13 @@ static void open_ws(proto_t *p) {
 
 static void reset_generation(proto_t *p, const char *why) {
   log_info("reset generation: %s", why ? why : "");
+  for (int i = 0; i < p->slot_count; i++) {
+    slot_t *sl = &p->slots[i];
+    if (sl->is_approve && sl->state == SLOT_RUNNING && sl->proc_open && !sl->proc_exited) {
+      sl->cancelled = 1;
+      slot_kill(sl, SIGTERM);
+    }
+  }
   p->app->epoch_known = 0;
   p->app->epoch = 0;
   p->announced = 0;
@@ -906,6 +919,8 @@ static void slot_build_result(slot_t *s) {
               approved ? "true" : "false", outcome, seconds);
     jb_json_str(&b, text.data ? text.data : "{}");
     jb_puts(&b, "}]}");
+  } else if (s->spawn_failed && s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0) {
+    jb_puts(&b, "{\"ok\":false,\"code\":\"sandbox_unavailable\",\"message\":\"the sandbox runner (bwrap) is not available: only mode full can run\"}");
   } else if (s->spawn_failed) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"internal\",\"message\":\"cannot spawn the shell\"}");
   } else if (s->cancelled) {
@@ -948,10 +963,34 @@ static void slot_build_result(slot_t *s) {
     else jb_printf(&report, "{\"code\":%d,\"signal\":null", s->exit_status);
     jb_puts(&report, ",\"cwd\":");
     jb_json_str(&report, cwd);
+    const char *smode = s->sandbox_mode[0] ? s->sandbox_mode : "full";
+    int enforced = strcmp(smode, "full") != 0;
+    /* classification like the JS client: the kernel's refusal signature in stderr
+       is what tells a policy denial from an ordinary command error */
+    char low[4096];
+    size_t ln = strlen(s->errout.data ? s->errout.data : "");
+    if (ln >= sizeof(low)) ln = sizeof(low) - 1;
+    for (size_t i = 0; i < ln; i++) {
+      char ch = s->errout.data[i];
+      low[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
+    }
+    low[ln] = '\0';
+    const char *signature = NULL;
+    if (strstr(low, "read-only file system")) signature = "read-only file system";
+    else if (strstr(low, "permission denied")) signature = "permission denied";
+    else if (strstr(low, "operation not permitted")) signature = "operation not permitted";
+    int runner_failure = strstr(low, "bwrap: ") != NULL;
+    int denied = enforced && !runner_failure && signature != NULL;
     jb_puts(&report, ",\"sandbox\":{\"mode\":");
-    jb_json_str(&report, s->sandbox_mode[0] ? s->sandbox_mode : "full");
+    jb_json_str(&report, smode);
     jb_puts(&report, ",\"enforcement\":");
-    jb_json_str(&report, s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0 ? "bwrap" : "none");
+    jb_json_str(&report, enforced ? "bwrap" : "none");
+    jb_printf(&report, ",\"denied\":%s,\"failed\":%s,\"runnerFailure\":%s,\"signature\":",
+              denied ? "true" : "false",
+              (s->exit_status != 0 || s->term_signal || s->timed_out) ? "true" : "false",
+              runner_failure ? "true" : "false");
+    if (denied) jb_json_str(&report, signature);
+    else jb_puts(&report, "null");
     jb_puts(&report, "}");
     jb_puts(&report, "}");
     jb_json_str(&b, report.data ? report.data : "{}");
@@ -1106,32 +1145,22 @@ static void on_stdin_written(uv_write_t *req, int status);
  * else about this command.
  */
 static char **slot_env_build(slot_t *s, const char *const *extra, int extra_count) {
-  char **env = NULL;
-  int utf8 = 0;
+  /* LC_ALL/LANG are forced to C, as the JS client does: a kernel refusal must
+     come in English — the denial signatures are matched on that text. Raw bytes
+     of UTF-8 output are not affected by the C locale. */
   int count = 0;
-  for (char **e = environ; *e; e++) {
-    count++;
-    if (!utf8 && (strncmp(*e, "LC_ALL=", 7) == 0 || strncmp(*e, "LC_CTYPE=", 9) == 0 || strncmp(*e, "LANG=", 5) == 0)) {
-      const char *v = strchr(*e, '=');
-      if (v) {
-        for (const char *q = v + 1; *q; q++) {
-          if ((q[0] == 'U' || q[0] == 'u') && (q[1] == 'T' || q[1] == 't') && (q[2] == 'F' || q[2] == 'f')) {
-            utf8 = 1;
-            break;
-          }
-        }
-      }
-    }
-  }
-  env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 3));
+  for (char **e = environ; *e; e++) count++;
+  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 4));
   if (!env) return NULL;
   int i = 0;
-  for (char **e = environ; *e; e++) env[i++] = *e;
-  for (int k = 0; k < extra_count; k++) env[i++] = (char *)extra[k];
-  if (!utf8) {
-    const char *c = arena_strdup(&s->arena, "LC_ALL=C.UTF-8");
-    if (c) env[i++] = (char *)c;
+  for (char **e = environ; *e; e++) {
+    if (strncmp(*e, "LC_ALL=", 7) == 0 || strncmp(*e, "LANG=", 5) == 0 ||
+        strncmp(*e, "LC_CTYPE=", 9) == 0 || strncmp(*e, "LC_MESSAGES=", 12) == 0) continue;
+    env[i++] = *e;
   }
+  for (int k = 0; k < extra_count; k++) env[i++] = (char *)extra[k];
+  env[i++] = arena_strdup(&s->arena, "LC_ALL=C");
+  env[i++] = arena_strdup(&s->arena, "LANG=C");
   env[i] = NULL;
   return env;
 }
@@ -2850,18 +2879,58 @@ static void on_pipe_transfer_done(curlu_req_t *req, long status, const char *bod
 static void pipe_spawn(slot_t *s, int dir) {
   proto_t *p = s->p;
   uv_loop_t *loop = p->loop;
-  char *argv[4];
-  argv[0] = "/bin/sh";
-  argv[1] = "-c";
-  argv[2] = s->command;
-  argv[3] = NULL;
+  /* the sandbox applies to pipes too: same profile as exec */
+  int sandboxed = s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0;
+  char roots_p[16][1024];
+  int rp = 0;
+  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_p, 16, &rp, 0);
+  int cap = 16 + rp * 3 + 8;
+  char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
+  if (!argv) {
+    s->proc_exited = 1;
+    s->err_closed = 1;
+    s->out_closed = 1;
+    s->exit_status = 127;
+    pipe_try_finish(s);
+    return;
+  }
+  int ac = 0;
+  char bwrap_cwd[PATH_MAX] = "";
+  if (sandboxed) {
+    static const char *pre[] = {
+      "bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--unshare-pid", "--unshare-net",
+      "--proc", "/proc", "--die-with-parent"
+    };
+    for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) argv[ac++] = (char *)pre[i];
+    if (strcmp(s->sandbox_mode, "rw") == 0) {
+      argv[ac++] = (char *)"--tmpfs";
+      argv[ac++] = (char *)"/tmp";
+      for (int i = 0; i < rp && ac + 3 < cap; i++) {
+        char *r = arena_strdup(&s->arena, roots_p[i]);
+        if (!r) continue;
+        argv[ac++] = (char *)"--bind";
+        argv[ac++] = r;
+        argv[ac++] = r;
+      }
+    }
+    if (s->has_cwd) {
+      argv[ac++] = (char *)"--chdir";
+      snprintf(bwrap_cwd, sizeof(bwrap_cwd), "%s", s->cwd);
+      argv[ac++] = bwrap_cwd;
+    }
+    argv[ac++] = (char *)"--";
+  }
+  argv[ac++] = (char *)"/bin/sh";
+  argv[ac++] = (char *)"-c";
+  argv[ac++] = s->command;
+  argv[ac] = NULL;
   uv_process_options_t opts;
   memset(&opts, 0, sizeof(opts));
   opts.file = argv[0];
   opts.args = argv;
   opts.exit_cb = on_pipe_exit;
   opts.flags = UV_PROCESS_DETACHED;
-  if (s->has_cwd) opts.cwd = s->cwd;
+  if (s->has_cwd && !sandboxed) opts.cwd = s->cwd;
 #ifndef _WIN32
   opts.env = slot_env_build(s, NULL, 0);
 #endif
@@ -2941,6 +3010,7 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
     return;
   }
   s->is_pipe = dir;
+  snprintf(s->sandbox_mode, sizeof(s->sandbox_mode), "%s", effective_sandbox_mode(p, cmd));
   snprintf(s->pipe_host_path, sizeof(s->pipe_host_path), "%s", host_path);
   s->command = arena_strdup(&s->arena, command);
   const char *cwd = json_str(json_obj_get(args, "cwd"), NULL);
@@ -3008,6 +3078,25 @@ static long long wall_ms(void) {
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
+
+static const char *signal_name(int sig) {
+  switch (sig) {
+    case 1: return "SIGHUP";
+    case 2: return "SIGINT";
+    case 3: return "SIGQUIT";
+    case 6: return "SIGABRT";
+    case 9: return "SIGKILL";
+    case 11: return "SIGSEGV";
+    case 13: return "SIGPIPE";
+    case 14: return "SIGALRM";
+    case 15: return "SIGTERM";
+    default: return NULL;
+  }
+}
+
+static const char *job_enforcement(const job_t *j) {
+  return (j->sandbox_mode[0] && strcmp(j->sandbox_mode, "full") != 0) ? "bwrap" : "none";
 }
 
 static const char *job_status_name(int status) {
@@ -3092,10 +3181,7 @@ static void on_job_handle_closed(uv_handle_t *h);
 
 static void on_job_timer(uv_timer_t *timer) {
   job_t *j = timer->data;
-  if (j->status == JOB_RUNNING) {
-    j->status = JOB_STOPPING;
-    job_kill(j, SIGKILL);
-  }
+  if (j->status == JOB_RUNNING) job_kill(j, SIGKILL);
 }
 
 static void on_job_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
@@ -3305,7 +3391,7 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       j->proc_exited = 1;
       job_close_handles(j);
       char out[128];
-      snprintf(out, sizeof(out), "{\"id\":\"%s\",\"status\":\"failed\"}", j->id);
+      snprintf(out, sizeof(out), "{\"id\":\"%s\",\"status\":\"running\"}", j->id);
       api_text(s, out);
       return;
     }
@@ -3376,15 +3462,22 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
     jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
     jb_puts(&t, ",\"status\":"); jb_json_str(&t, job_status_name(j->status));
     if (j->status == JOB_COMPLETED || j->status == JOB_KILLED) {
-      if (j->exit_signal) jb_printf(&t, ",\"code\":null,\"signal\":%d", j->exit_signal);
-      else jb_printf(&t, ",\"code\":%d,\"signal\":null", j->exit_code);
+      if (j->exit_signal) {
+        const char *sn = signal_name(j->exit_signal);
+        char num[16];
+        if (!sn) { snprintf(num, sizeof(num), "SIG%d", j->exit_signal); sn = num; }
+        jb_puts(&t, ",\"code\":null,\"signal\":");
+        jb_json_str(&t, sn);
+      } else {
+        jb_printf(&t, ",\"code\":%d,\"signal\":null", j->exit_code);
+      }
     } else {
       jb_puts(&t, ",\"code\":null,\"signal\":null");
     }
     jb_printf(&t, ",\"offset\":%llu,\"dropped\":%llu", j->total, j->total - j->ring_payload);
     long long took = (j->ended_ms ? j->ended_ms : wall_ms()) - j->started_ms;
     jb_printf(&t, ",\"tookMs\":%lld,\"sandbox\":", took);
-    jb_json_str(&t, j->sandbox_mode[0] ? j->sandbox_mode : "none");
+    jb_json_str(&t, job_enforcement(j));
     jb_puts(&t, ",\"stdout\":");
     jb_json_str(&t, out_text.data ? out_text.data : "");
     jb_puts(&t, ",\"stderr\":");
@@ -3436,12 +3529,12 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       first = 0;
       jb_puts(&t, "{\"id\":"); jb_json_str(&t, j->id);
       jb_puts(&t, ",\"status\":"); jb_json_str(&t, job_status_name(j->status));
-      if (j->status == JOB_COMPLETED || j->status == JOB_KILLED) jb_printf(&t, ",\"code\":%d", j->exit_code);
+      if ((j->status == JOB_COMPLETED || j->status == JOB_KILLED) && !j->exit_signal) jb_printf(&t, ",\"code\":%d", j->exit_code);
       else jb_puts(&t, ",\"code\":null");
       jb_puts(&t, ",\"command\":");
       jb_json_str(&t, j->command);
       jb_puts(&t, ",\"sandbox\":");
-      jb_json_str(&t, j->sandbox_mode[0] ? j->sandbox_mode : "none");
+      jb_json_str(&t, job_enforcement(j));
       jb_printf(&t, ",\"bytes\":%llu,\"tookMs\":%lld}", j->total,
                 (j->ended_ms ? j->ended_ms : wall_ms()) - j->started_ms);
     }
@@ -3546,14 +3639,18 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     int killed = 0;
     for (int i = 0; i < p->slot_count; i++) {
       slot_t *o = &p->slots[i];
-      if (o == s || o->state != SLOT_RUNNING || o->seq != target || o->proc_exited) continue;
+      if (o == s || o->state != SLOT_RUNNING || o->seq != target || o->proc_exited || !o->proc_open) continue;
       o->cancelled = 1;
-      slot_kill(o, SIGKILL);
+      slot_kill(o, SIGTERM);
       killed = 1;
       break;
     }
     if (killed) {
-      slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"cancelled\\\":true}\"}]}");
+      char rep[160];
+      snprintf(rep, sizeof(rep),
+               "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"cancelled\\\":true,\\\"seq\\\":%ld}\"}]}",
+               target);
+      slot_answer_static(s, rep);
     } else {
       slot_answer_static(s, "{\"ok\":true,\"results\":[{\"type\":\"text\",\"text\":\"{\\\"cancelled\\\":false,\\\"reason\\\":\\\"no_such_process\\\"}\"}]}");
     }

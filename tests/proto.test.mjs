@@ -366,17 +366,21 @@ test('a sandboxed command runs under bwrap: ro reads, rw writes only inside the 
   const r1 = fake.waitResult(44)
   fake.queue.push({
     seq: 44, api: 1, method: 'exec',
-    args: { command: `printf inside > ${dir}/w.txt && cat ${dir}/w.txt && (touch /etc/cdshnc-sb-test 2>/dev/null && echo wrote-etc || echo denied-etc)` },
+    args: { command: `printf inside > ${dir}/w.txt && cat ${dir}/w.txt && (touch /etc/cdshnc-sb-test && echo wrote-etc || echo denied-etc)` },
     timeout: 10, sandbox: { mode: 'rw' },
   })
   fake.maxCommandno = 44
   fake.pushState()
   const res1 = await r1
   assert.strictEqual(res1.ok, true)
-  assert.strictEqual(res1.results[0].text, 'insidedenied-etc\n')
+  assert.match(res1.results[0].text, /^insidedenied-etc/)
+  assert.match(res1.results[1].text, /Read-only file system/)
   const report = JSON.parse(res1.results.at(-1).text)
   assert.strictEqual(report.sandbox.mode, 'rw')
   assert.strictEqual(report.sandbox.enforcement, 'bwrap')
+  assert.strictEqual(report.sandbox.denied, true)
+  assert.strictEqual(report.sandbox.signature, 'read-only file system')
+  assert.strictEqual(report.sandbox.runnerFailure, false)
 
   // ro: even the root is read-only
   const r2 = fake.waitResult(45)
@@ -1216,7 +1220,7 @@ test('job: start, read output by offset, kill and list', async (t) => {
   assert.match(o2.stderr, /oops/)
   assert.strictEqual(o2.code, 0)
   assert.strictEqual(typeof o2.tookMs, 'number')
-  assert.match(o2.sandbox, /full/)
+  assert.strictEqual(o2.sandbox, 'none')
 
   const list = JSON.parse((await call(404, 'list', {})).results[0].text)
   assert.ok(list.jobs.some((j) => j.id === id && j.status === 'completed'))

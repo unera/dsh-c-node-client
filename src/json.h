@@ -27,6 +27,7 @@ typedef struct jval {
   struct jval **items;   /* array items, or object values */
   char **keys;           /* object keys, NULL for arrays */
   size_t count;
+  size_t cap;            /* allocation capacity of items (and keys) */
 } jval_t;
 
 /** Parse a NUL-terminated JSON text into the arena. NULL on error, *err gets a message. */

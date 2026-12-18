@@ -85,13 +85,20 @@ static void take_ask(yaml_document_t *doc, const yaml_node_t *root, config_t *cf
   if (cmd) copy_str(cfg->approval_command, sizeof(cfg->approval_command), cmd);
 }
 
+static double take_double(yaml_document_t *doc, const yaml_node_t *map, const char *key, double current) {
+  const char *v = scalar_of(map_get(doc, map, key));
+  if (!v) return current;
+  char *end = NULL;
+  double d = strtod(v, &end);
+  if (end == v || *end != '\0' || d != d || d < 0 || d > 1e9) return current;
+  return d;
+}
+
 static void take_signals(yaml_document_t *doc, const yaml_node_t *root, config_t *cfg) {
   const yaml_node_t *sig = map_get(doc, root, "signals");
   if (!sig || sig->type != YAML_MAPPING_NODE) return;
-  const char *v = scalar_of(map_get(doc, map_get(doc, sig, "int"), "timeout"));
-  if (v) cfg->sigint_timeout = strtod(v, NULL);
-  v = scalar_of(map_get(doc, map_get(doc, sig, "term"), "timeout"));
-  if (v) cfg->sigterm_timeout = strtod(v, NULL);
+  cfg->sigint_timeout = take_double(doc, map_get(doc, sig, "int"), "timeout", cfg->sigint_timeout);
+  cfg->sigterm_timeout = take_double(doc, map_get(doc, sig, "term"), "timeout", cfg->sigterm_timeout);
 }
 
 static void take_policy_rules(yaml_document_t *doc, const yaml_node_t *rules, config_t *cfg) {
@@ -148,6 +155,8 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     take_signals(&doc, root, cfg);
     take_ask(&doc, root, cfg);
     cfg->approval_ttl_seconds = take_int(&doc, root, "approvalTtlSeconds", cfg->approval_ttl_seconds);
+    cfg->approver_node_id = take_int(&doc, root, "approverNodeId", 0);
+    if (!cfg->approver_node_id) cfg->approver_node_id = take_int(&doc, root, "approver_node_id", 0);
 
     /* the old shape: `policy: {url: {rules}}` — flatten it, like the JS client */
     const yaml_node_t *policy = map_get(&doc, root, "policy");

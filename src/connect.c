@@ -200,6 +200,7 @@ static int config_set_key(const char *path, const char *key, const char *value, 
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
+    if (sz < 0) sz = 0;
     text = malloc((size_t)sz + 1);
     if (text) {
       len = fread(text, 1, (size_t)sz, f);

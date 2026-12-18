@@ -1,6 +1,7 @@
 #include "arena.h"
 
 #include "backing.h"
+#include "mem.h"
 
 #include <stdint.h>
 #include <stdlib.h>
