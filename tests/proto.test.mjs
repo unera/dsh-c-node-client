@@ -6,7 +6,7 @@ import assert from 'node:assert'
 import { spawn } from 'node:child_process'
 import http from 'node:http'
 import { WebSocketServer } from 'ws'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, mkdirSync, statSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -1659,4 +1659,55 @@ test('a stale client_epoch makes the old instance exit', async (t) => {
   const exited = new Promise((resolve) => child.on('exit', (code) => resolve(code)))
   const code = await exited
   assert.strictEqual(code, 0)
+})
+
+
+test('job inherits the C locale like exec does', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const jid = fake.apiId('job')
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: jid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+  const st = JSON.parse((await call(911, 'start', { command: 'printf "%s|%s" "$LC_ALL" "$LANG"' })).results[0].text)
+  await sleep(300)
+  const o = JSON.parse((await call(912, 'output', { id: st.id })).results[0].text)
+  assert.strictEqual(o.stdout, 'C|C')
+})
+
+test('files-transfer: mode must be an octal string, not silently chmod 0', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-mode-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+  const tid = fake.apiId('files-transfer')
+  const call = async (seq, method, args) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({ seq, api: tid, method, args, timeout: 10, sandbox: { mode: 'full' } })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+  const dst = join(dir, 'x.bin')
+  const bad = await call(913, 'copyToDevice', { path: dst, hostPath: '/host/x', mode: 'overwrite' })
+  assert.strictEqual(bad.ok, false)
+  assert.strictEqual(bad.code, 'bad_args')
+  assert.strictEqual(existsSync(dst), false)
+
+  fake.downloads.set(914, { content: 'data', sha256: null })
+  const ok = await call(914, 'copyToDevice', { path: dst, hostPath: '/host/x', mode: '0640' })
+  assert.strictEqual(ok.ok, true)
+  assert.strictEqual(statSync(dst).mode & 0o777, 0o640)
 })

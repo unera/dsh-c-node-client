@@ -2358,6 +2358,22 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
 
 /* ── files-transfer: one HTTP request per file ───────────────────────── */
 
+/* `mode` is an octal string ("0644", "755"): anything else is a mistake, not
+   a silent chmod 0. Returns 0 and the masked mode, or -1. */
+static int transfer_mode_parse(const char *text, unsigned *out) {
+  if (!text || !*text) return -1;
+  size_t n = strlen(text);
+  if (n > 4) return -1;
+  unsigned v = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (text[i] < '0' || text[i] > '7') return -1;
+    v = v * 8 + (unsigned)(text[i] - '0');
+  }
+  if (v > 0777) return -1;
+  *out = v;
+  return 0;
+}
+
 static void transfer_fail_from_body(slot_t *s, long status, const char *body, size_t len, const char *err) {
   char code[64];
   char message[512];
@@ -2406,7 +2422,14 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
   }
   const char *mode = json_str(json_obj_get(args, "mode"), NULL);
   snprintf(s->transfer_target, sizeof(s->transfer_target), "%s", target);
-  if (mode && *mode) snprintf(s->transfer_mode, sizeof(s->transfer_mode), "%s", mode);
+  if (mode && *mode) {
+    unsigned mv = 0;
+    if (transfer_mode_parse(mode, &mv) != 0) {
+      api_fail(s, "bad_args", "mode must be an octal string like \"0644\"");
+      return;
+    }
+    snprintf(s->transfer_mode, sizeof(s->transfer_mode), "%03o", mv);
+  }
 
   char url[1400];
   if (strcmp(method, "copyFromDevice") == 0) {
@@ -2513,7 +2536,10 @@ static void on_transfer_done(curlu_req_t *req, long status, const char *body, si
   unsigned fmode = 0600;
   port_stat_t existing;
   if (port_stat(s->transfer_target, &existing) == 0) fmode = existing.mode & 0777;
-  if (s->transfer_mode[0]) fmode = (unsigned)(strtol(s->transfer_mode, NULL, 8) & 0777);
+  if (s->transfer_mode[0]) {
+    unsigned mv = 0;
+    if (transfer_mode_parse(s->transfer_mode, &mv) == 0) fmode = mv;
+  }
   port_chmod(s->transfer_part, fmode);
   if (port_rename(s->transfer_part, s->transfer_target) != 0) {
     port_unlink(s->transfer_part);
@@ -3316,6 +3342,7 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
     opts.args = argv;
     opts.exit_cb = on_job_exit;
     opts.flags = UV_PROCESS_DETACHED;
+    opts.env = slot_env_build(s, NULL, 0);
     if (!sandboxed && cwd && *cwd) opts.cwd = cwd;
 
     uv_stdio_container_t stdio[3];
