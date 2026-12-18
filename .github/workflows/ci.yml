@@ -62,7 +62,7 @@ jobs:
         shell: msys2 {0}
         run: |
           git clone --depth 1 --branch 0.2.5 https://github.com/yaml/libyaml.git yaml-src
-          cmake -S yaml-src -B yaml-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/yaml-prefix"
+          cmake -S yaml-src -B yaml-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_INSTALL_PREFIX="$PWD/yaml-prefix"
           cmake --build yaml-build
           cmake --install yaml-build
       - name: configure and build
