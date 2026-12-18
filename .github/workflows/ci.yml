@@ -67,8 +67,30 @@ jobs:
         run: |
           mkdir -p dist
           cp build/c-dshnc.exe dist/
-          ldd build/c-dshnc.exe | grep -i "mingw" || true
+          for dll in $(ldd build/c-dshnc.exe | grep '/mingw64/' | awk '{print $3}'); do
+            cp "$dll" dist/
+          done
+          ls -l dist/
       - uses: actions/upload-artifact@v4
         with:
           name: c-dshnc-windows-x64
           path: dist/
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: list
+        run: find dist -type f -exec ls -l {} \;
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/c-dshnc-linux-x64/c-dshnc
+            dist/c-dshnc-macos-arm64/c-dshnc
+            dist/c-dshnc-windows-x64/*
