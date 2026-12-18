@@ -782,7 +782,7 @@ static void schedule_retry(proto_t *p, long ms) {
 /* ── slots: command execution on arenas ──────────────────────────────── */
 
 static void on_slot_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
-static void on_slot_exit(uv_process_t *proc, long exit_status, int term_signal);
+static void on_slot_exit(uv_process_t *proc, int64_t exit_status, int term_signal);
 static void on_slot_timeout(uv_timer_t *timer);
 static void on_slot_handle_closed(uv_handle_t *h);
 
@@ -1088,7 +1088,7 @@ static void on_slot_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
   }
 }
 
-static void on_slot_exit(uv_process_t *proc, long exit_status, int term_signal) {
+static void on_slot_exit(uv_process_t *proc, int64_t exit_status, int term_signal) {
   slot_t *s = proc->data;
   log_debug("slot seq=%ld exit status=%ld signal=%d", s->seq, exit_status, term_signal);
   s->proc_exited = 1;
@@ -2676,7 +2676,7 @@ static void on_pipe_data(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf
   }
 }
 
-static void on_pipe_exit(uv_process_t *proc, long exit_status, int term_signal) {
+static void on_pipe_exit(uv_process_t *proc, int64_t exit_status, int term_signal) {
   slot_t *s = proc->data;
   s->proc_exited = 1;
   s->exit_status = (int)exit_status;
@@ -3144,7 +3144,7 @@ static void on_job_pipe(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf)
   }
 }
 
-static void on_job_exit(uv_process_t *proc, long exit_status, int term_signal) {
+static void on_job_exit(uv_process_t *proc, int64_t exit_status, int term_signal) {
   job_t *j = proc->data;
   j->proc_exited = 1;
   j->exit_code = (int)exit_status;
