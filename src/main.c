@@ -20,6 +20,7 @@
 #include "backing.h"
 #include "optparse.h"
 #include "mem.h"
+#include "port.h"
 
 static uv_loop_t *g_loop;
 static proto_t *g_proto;
@@ -146,6 +147,7 @@ int main(int argc, char **argv) {
       return 2;
     }
     log_init(LOG_INFO);
+  log_info("c-dshnc %s starting (pid %d)", CDSHNC_VERSION, port_getpid());
     char err[512] = "";
     if (connect_cmd(target, name, err, sizeof(err)) != 0) {
       fprintf(stderr, "c-dshnc: %s\n", err);

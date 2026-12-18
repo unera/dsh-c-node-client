@@ -645,8 +645,8 @@ static void ws_on_open(void *ud) {
   proto_t *p = ud;
   if (p->stopped) return;
   p->app->ws_connected = 1;
-  log_info("connected: node=%ld epoch=%ld client_epoch=%ld server=%s",
-           p->app->node_id, p->app->epoch, p->app->client_epoch, p->app->cfg.server);
+  log_info("connected: c-dshnc %s node=%ld epoch=%ld client_epoch=%ld server=%s",
+           CDSHNC_VERSION, p->app->node_id, p->app->epoch, p->app->client_epoch, p->app->cfg.server);
   note_seen(p);
   send_state(p);
   p->wake_pending = 1;
