@@ -13,7 +13,9 @@
 #include "json.h"
 #include "config.h"
 
-#define CDSHNC_VERSION "0.0.1"
+#ifndef CDSHNC_VERSION
+#define CDSHNC_VERSION "0.1.0"
+#endif
 
 typedef struct app {
   config_t cfg;

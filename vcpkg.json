@@ -1,0 +1,9 @@
+{
+  "name": "c-dshnc",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "libuv",
+    "libyaml",
+    "curl"
+  ]
+}

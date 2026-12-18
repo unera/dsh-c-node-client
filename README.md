@@ -138,9 +138,17 @@ While draining the client does not ask for commands and does not send `state`
 ## Build
 
 ```sh
-cmake -B build
+cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
+
+Linux needs libuv, libyaml and libcurl (8.11+ for `curl_ws_*`): `libuv1-dev
+libyaml-dev libcurl4-openssl-dev`. macOS: `brew install libuv libyaml curl
+pkg-config`. Windows: `vcpkg install --triplet x64-windows-static` and configure
+with the vcpkg toolchain (see `.github/workflows/ci.yml`).
+
+CI builds Linux, macOS and Windows binaries and uploads them as workflow
+artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64).
 
 Dependencies: libuv, libyaml (`yaml.h`) and libcurl (8.11+ for `curl_ws_*`).
 

@@ -279,11 +279,13 @@ int main(int argc, char **argv) {
   uv_signal_t sigint, sigterm, sighup;
   uv_signal_init(&loop, &sigint);
   uv_signal_start(&sigint, on_sigint, SIGINT);
+#ifndef _WIN32
   uv_signal_init(&loop, &sigterm);
   uv_signal_start(&sigterm, on_sigterm, SIGTERM);
 #ifdef SIGHUP
   uv_signal_init(&loop, &sighup);
   uv_signal_start(&sighup, on_sighup, SIGHUP);
+#endif
 #endif
 
   printf("listening %s\n", app.listen_address);
@@ -296,12 +298,14 @@ int main(int argc, char **argv) {
   proto_stop(proto);
   http_server_close(srv);
   uv_signal_stop(&sigint);
-  uv_signal_stop(&sigterm);
   uv_close((uv_handle_t *)&sigint, NULL);
+#ifndef _WIN32
+  uv_signal_stop(&sigterm);
   uv_close((uv_handle_t *)&sigterm, NULL);
 #ifdef SIGHUP
   uv_signal_stop(&sighup);
   uv_close((uv_handle_t *)&sighup, NULL);
+#endif
 #endif
   uv_run(&loop, UV_RUN_DEFAULT);
   proto_final_free(proto);

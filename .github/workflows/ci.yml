@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libyaml-dev libcurl4-openssl-dev libssl-dev zlib1g-dev
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build -j
+      - name: tests
+        run: CDSHNC_BIN=build/c-dshnc node --test tests/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-dshnc-linux-x64
+          path: build/c-dshnc
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: deps
+        run: brew install libuv libyaml curl pkg-config
+      - name: pkg-config paths
+        run: |
+          echo "PKG_CONFIG_PATH=$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix libuv)/lib/pkgconfig:$(brew --prefix libyaml)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build -j
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-dshnc-macos-arm64
+          path: build/c-dshnc
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: locate vcpkg
+        run: |
+          $root = $env:VCPKG_ROOT
+          if (-not $root) { $root = $env:VCPKG_INSTALLATION_ROOT }
+          if (-not $root) { $root = "C:\vcpkg" }
+          "VCPKG_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "vcpkg root: $root"
+          & "$root\vcpkg.exe" version
+      - name: cache vcpkg
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.VCPKG_ROOT }}/installed
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+      - name: vcpkg install
+        run: '& "$env:VCPKG_ROOT\vcpkg.exe" install --triplet x64-windows-static'
+      - name: configure
+        run: >-
+          cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake"
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static
+      - name: build
+        run: cmake --build build --config Release -j
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-dshnc-windows-x64
+          path: build/Release/c-dshnc.exe

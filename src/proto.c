@@ -1,23 +1,19 @@
 #include "proto.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
 #ifndef _WIN32
 #include <limits.h>
-#include <unistd.h>
-#endif
-#ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
 extern char **environ;
+#else
+#include <windows.h>
 #endif
+#include "port.h"
 
 #include "arena.h"
 #include "curl_uv.h"
@@ -158,6 +154,7 @@ typedef struct slot {
   int term_signal;
   int timed_out;
   int spawn_failed;
+  int sandbox_unsupported;
   int done;
   int open_handles;
   const char *result_body;
@@ -919,7 +916,7 @@ static void slot_build_result(slot_t *s) {
               approved ? "true" : "false", outcome, seconds);
     jb_json_str(&b, text.data ? text.data : "{}");
     jb_puts(&b, "}]}");
-  } else if (s->spawn_failed && s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0) {
+  } else if (s->sandbox_unsupported || (s->spawn_failed && s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0)) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"sandbox_unavailable\",\"message\":\"the sandbox runner (bwrap) is not available: only mode full can run\"}");
   } else if (s->spawn_failed) {
     jb_puts(&b, "{\"ok\":false,\"code\":\"internal\",\"message\":\"cannot spawn the shell\"}");
@@ -954,7 +951,7 @@ static void slot_build_result(slot_t *s) {
     }
     char cwd[1024];
     if (s->has_cwd) snprintf(cwd, sizeof(cwd), "%s", s->cwd);
-    else if (!getcwd(cwd, sizeof(cwd))) cwd[0] = '\0';
+    else if (port_getcwd(cwd, sizeof(cwd)) != 0) cwd[0] = '\0';
     if (!first) jb_puts(&b, ",");
     jb_puts(&b, "{\"type\":\"text\",\"text\":");
     jbuf_t report;
@@ -1012,9 +1009,7 @@ static void slot_report(slot_t *s) {
     const char *rb = s->result_body;
     size_t n = rb ? strlen(rb) : 0;
     if (n >= 2 && rb[n - 1] == '}') {
-      struct timeval tv;
-      gettimeofday(&tv, NULL);
-      long long now_ms = (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+      long long now_ms = port_now_ms();
       jbuf_t with_now;
       jb_init_arena(&with_now, &s->arena, n + 64);
       if (!with_now.oom) {
@@ -1137,17 +1132,45 @@ static void on_slot_timeout(uv_timer_t *timer) {
 
 static void on_stdin_written(uv_write_t *req, int status);
 
-#ifndef _WIN32
 /**
- * The child inherits the environment, but if none of its locale variables asks
- * for UTF-8 the shell tools would turn Cyrillic into '?' — so a UTF-8 locale is
- * added when there is none. The array lives in the slot arena, as everything
- * else about this command.
+ * The child inherits the environment with LC_ALL/LANG forced to C (the JS client
+ * does the same: a kernel refusal must come in English — the denial signatures
+ * are matched on that text; raw bytes of UTF-8 output are not affected).
  */
 static char **slot_env_build(slot_t *s, const char *const *extra, int extra_count) {
-  /* LC_ALL/LANG are forced to C, as the JS client does: a kernel refusal must
-     come in English — the denial signatures are matched on that text. Raw bytes
-     of UTF-8 output are not affected by the C locale. */
+#ifdef _WIN32
+  LPCH block = GetEnvironmentStringsA();
+  int count = 0;
+  if (block) {
+    const char *q = block;
+    while (*q) {
+      if (strncmp(q, "LC_ALL=", 7) != 0 && strncmp(q, "LANG=", 5) != 0) count++;
+      q += strlen(q) + 1;
+    }
+  }
+  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 3));
+  if (env) {
+    int i = 0;
+    if (block) {
+      const char *q = block;
+      while (*q) {
+        size_t n = strlen(q);
+        if (strncmp(q, "LC_ALL=", 7) != 0 && strncmp(q, "LANG=", 5) != 0) {
+          char *copy = arena_alloc(&s->arena, n + 1);
+          if (copy) memcpy(copy, q, n + 1);
+          env[i++] = copy;
+        }
+        q += n + 1;
+      }
+      FreeEnvironmentStringsA(block);
+    }
+    for (int k = 0; k < extra_count; k++) env[i++] = arena_strdup(&s->arena, extra[k]);
+    env[i++] = arena_strdup(&s->arena, "LC_ALL=C");
+    env[i++] = arena_strdup(&s->arena, "LANG=C");
+    env[i] = NULL;
+  }
+  return env;
+#else
   int count = 0;
   for (char **e = environ; *e; e++) count++;
   char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 4));
@@ -1163,8 +1186,8 @@ static char **slot_env_build(slot_t *s, const char *const *extra, int extra_coun
   env[i++] = arena_strdup(&s->arena, "LANG=C");
   env[i] = NULL;
   return env;
-}
 #endif
+}
 
 static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
                        const char *stdin_data, size_t stdin_len) {
@@ -1308,10 +1331,19 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   /* ro/rw run under bwrap (the same profile the JS client uses): the host is
      read-only, the network is cut off, rw adds the allowed roots and /tmp */
   int sandboxed = strcmp(s->sandbox_mode, "full") != 0;
+  if (sandboxed && !port_sandbox_supported()) {
+    s->spawn_failed = 1;
+    s->sandbox_unsupported = 1;
+    s->proc_exited = 1;
+    s->out_closed = 1;
+    s->err_closed = 1;
+    slot_try_finish(s);
+    return;
+  }
   char roots_pre[16][1024];
   int rcount_pre = 0;
   if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_pre, 16, &rcount_pre, 0);
-  int cap = 16 + rcount_pre * 3 + 8;
+  int cap = 16 + rcount_pre * 3 + 12;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
   if (!argv) {
     s->spawn_failed = 1;
@@ -1350,9 +1382,9 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     }
     argv[ac++] = (char *)"--";
   }
-  argv[ac++] = (char *)"/bin/sh";
-  argv[ac++] = (char *)"-c";
-  argv[ac++] = s->command;
+  const char *shell[6];
+  int shell_n = port_shell_argv(s->command, shell);
+  for (int k = 0; k < shell_n; k++) argv[ac++] = (char *)shell[k];
   argv[ac] = NULL;
   char **env = slot_env_build(s, NULL, 0);
   slot_spawn(s, argv, env, sandboxed ? NULL : (s->has_cwd ? s->cwd : NULL), s->stdin_data, s->stdin_len);
@@ -1668,86 +1700,10 @@ static int path_inside(const char *path, const char *root) {
   return path[rl] == '\0' || path[rl] == '/';
 }
 
-/* Lexically normalise an absolute path: "." and ".." resolved against the
-   segments, no symlink lookup. A ".." that climbs past the root is refused. */
-static int path_normalize(const char *in, char *out, size_t sz) {
-  char seg[PATH_MAX];
-  const char *segs[512];
-  size_t lens[512];
-  int count = 0;
-  const char *p = in;
-  while (*p) {
-    while (*p == '/') p++;
-    if (!*p) break;
-    const char *start = p;
-    while (*p && *p != '/') p++;
-    size_t len = (size_t)(p - start);
-    if (len == 1 && start[0] == '.') continue;
-    if (len == 2 && start[0] == '.' && start[1] == '.') {
-      if (count == 0) return -1;
-      count--;
-      continue;
-    }
-    if (count >= 512 || len >= sizeof(seg)) return -1;
-    segs[count] = start;
-    lens[count] = len;
-    count++;
-  }
-  size_t w = 0;
-  if (w + 1 >= sz) return -1;
-  out[w++] = '/';
-  for (int i = 0; i < count; i++) {
-    if (w + lens[i] + 2 >= sz) return -1;
-    if (i) out[w++] = '/';
-    memcpy(out + w, segs[i], lens[i]);
-    w += lens[i];
-  }
-  out[w] = '\0';
-  return 0;
-}
-
-/* realpath for the existing prefix, the normalized tail appended */
+/* Absolute, lexically normalized (a ".." that climbs past the root is refused),
+   symlinks resolved for the existing prefix — see port_canonical(). */
 static int canonical_path(const char *input, char *out, size_t sz) {
-  char absolute[PATH_MAX];
-  char joined[PATH_MAX];
-  if (input[0] == '/') {
-    snprintf(joined, sizeof(joined), "%s", input);
-  } else {
-    char cwd[PATH_MAX];
-    if (!getcwd(cwd, sizeof(cwd))) return -1;
-    snprintf(joined, sizeof(joined), "%s/%s", cwd, input);
-  }
-  if (path_normalize(joined, absolute, sizeof(absolute)) != 0) return -1;
-  char resolved[PATH_MAX];
-  if (realpath(absolute, resolved)) {
-    snprintf(out, sz, "%s", resolved);
-    return 0;
-  }
-  /* walk up to the nearest existing directory */
-  char tail[PATH_MAX] = "";
-  char cur[PATH_MAX];
-  snprintf(cur, sizeof(cur), "%s", absolute);
-  for (;;) {
-    char *slash = strrchr(cur, '/');
-    if (!slash || slash == cur) break;
-    size_t tail_len = strlen(tail);
-    char saved[PATH_MAX];
-    snprintf(saved, sizeof(saved), "%s", slash + 1);
-    if (tail_len + strlen(saved) + 2 < sizeof(tail)) {
-      char joined[PATH_MAX];
-      if (tail_len) snprintf(joined, sizeof(joined), "%s/%s", saved, tail);
-      else snprintf(joined, sizeof(joined), "%s", saved);
-      snprintf(tail, sizeof(tail), "%s", joined);
-    }
-    *slash = '\0';
-    if (realpath(cur, resolved)) {
-      if (tail[0]) snprintf(out, sz, "%s/%s", resolved, tail);
-      else snprintf(out, sz, "%s", resolved);
-      return 0;
-    }
-  }
-  snprintf(out, sz, "%s", absolute);
-  return 0;
+  return port_canonical(input, out, sz);
 }
 
 static int assert_allowed(proto_t *p, const char *canonical, int allow_root, char *err, size_t errsz) {
@@ -1820,8 +1776,8 @@ static int session_dir(proto_t *p, const char *session, int create, char *out, s
   }
   for (int i = 0; i < p->session_count; i++) {
     if (strcmp(p->sessions[i].name, safe) == 0) {
-      struct stat st;
-      if (stat(p->sessions[i].dir, &st) == 0 && S_ISDIR(st.st_mode)) {
+      port_stat_t st;
+      if (port_stat(p->sessions[i].dir, &st) == 0 && st.is_dir) {
         snprintf(out, sz, "%s", p->sessions[i].dir);
         return 0;
       }
@@ -1839,18 +1795,7 @@ static int session_dir(proto_t *p, const char *session, int create, char *out, s
   }
   snprintf(out, sz, "%s/%s", base, safe);
   if (assert_allowed(p, out, 1, err, errsz) != 0) return -1;
-  if (create) {
-    char parent[PATH_MAX];
-    snprintf(parent, sizeof(parent), "%s", out);
-    for (char *q = parent + 1; *q; q++) {
-      if (*q == '/') {
-        *q = '\0';
-        mkdir(parent, 0755);
-        *q = '/';
-      }
-    }
-    mkdir(out, 0755);
-  }
+  if (create) port_mkdirs(out);
   return 0;
 }
 
@@ -1911,12 +1856,12 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "workdir_denied", err);
       return;
     }
-    struct stat st;
-    if (stat(target, &st) != 0) {
+    port_stat_t st;
+    if (port_stat(target, &st) != 0) {
       api_fail(s, "workdir_not_found", "directory does not exist");
       return;
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!st.is_dir) {
       api_fail(s, "workdir_invalid", "path is not a directory");
       return;
     }
@@ -1961,29 +1906,20 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "workdir_denied", err);
       return;
     }
-    struct stat st;
-    int existed = stat(target, &st) == 0;
-    if (existed && !S_ISDIR(st.st_mode)) {
+    port_stat_t st;
+    int existed = port_stat(target, &st) == 0;
+    if (existed && !st.is_dir) {
       api_fail(s, "workdir_invalid", "exists and is not a directory");
       return;
     }
     if (!existed) {
-      char parent[PATH_MAX];
-      snprintf(parent, sizeof(parent), "%s", target);
-      for (char *q = parent + 1; *q; q++) {
-        if (*q == '/') {
-          *q = '\0';
-          mkdir(parent, 0755);
-          *q = '/';
-        }
-      }
-      if (mkdir(target, 0755) != 0 && errno != EEXIST) {
+      if (port_mkdirs(target) != 0) {
         api_fail(s, "workdir_invalid", strerror(errno));
         return;
       }
     }
     const char *mode = json_str(json_obj_get(args, "mode"), NULL);
-    if (mode && *mode) chmod(target, (mode_t)strtol(mode, NULL, 8) & 0777);
+    if (mode && *mode) port_chmod(target, (unsigned)strtol(mode, NULL, 8) & 0777);
     jbuf_t t;
     jb_init_arena(&t, &s->arena, strlen(target) + 64);
     jb_puts(&t, "{\"dir\":");
@@ -2019,21 +1955,18 @@ static int file_target(proto_t *p, const char *path, char *out, size_t sz, char 
   return -1;
 }
 
-static void file_version(const struct stat *st, char *out, size_t sz) {
-  long long ms = (long long)st->st_mtim.tv_sec * 1000 + st->st_mtim.tv_nsec / 1000000;
-  snprintf(out, sz, "%lld-%lld", (long long)st->st_size, ms);
+static void file_version(const port_stat_t *st, char *out, size_t sz) {
+  snprintf(out, sz, "%lld-%lld", st->size, st->mtime_ms);
 }
 
+/* create the parent directories of a file path (not the file itself) */
 static void file_mkdirs(const char *path) {
-  char parent[PATH_MAX];
-  snprintf(parent, sizeof(parent), "%s", path);
-  for (char *q = parent + 1; *q; q++) {
-    if (*q == '/') {
-      *q = '\0';
-      mkdir(parent, 0755);
-      *q = '/';
-    }
-  }
+  char dir[PATH_MAX];
+  snprintf(dir, sizeof(dir), "%s", path);
+  char *slash = strrchr(dir, '/');
+  if (!slash || slash == dir) return;
+  *slash = '\0';
+  port_mkdirs(dir);
 }
 
 static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
@@ -2045,8 +1978,8 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     api_fail(s, "path_denied", err);
     return;
   }
-  struct stat st;
-  int exists = stat(target, &st) == 0;
+  port_stat_t st;
+  int exists = port_stat(target, &st) == 0;
   int stat_errno = exists ? 0 : errno;
 
   if (strcmp(method, "read") == 0) {
@@ -2054,7 +1987,7 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "not_found", "no such file");
       return;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (st.is_dir) {
       api_fail(s, "bad_args", "this is a directory (use list)");
       return;
     }
@@ -2069,7 +2002,7 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     if (ov && ov->type == J_NUM && ov->num > 0) offset = (long)ov->num;
     if (lv && lv->type == J_NUM && lv->num > 0) limit = (long)lv->num;
     if (fseek(f, (long)offset, SEEK_SET) != 0) { fclose(f); api_fail(s, "internal", "seek failed"); return; }
-    size_t size = (size_t)st.st_size;
+    size_t size = (size_t)st.size;
     size_t want = (size_t)limit;
     if ((size_t)offset >= size) want = 0;
     else if ((size_t)offset + want > size) want = size - (size_t)offset;
@@ -2113,35 +2046,34 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     const jval_t *cd = json_obj_get(args, "createDirs");
     if (!cd || json_bool(cd, 1) != 0) file_mkdirs(target);
     mode_t mode = 0600;
-    if (exists) mode = st.st_mode & 0777;
+    if (exists) mode = st.mode;
     char tmp[PATH_MAX + 96];
     static unsigned long tmp_seq = 0;
-    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)getpid(), ++tmp_seq, s->seq);
-    int wfd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, mode ? mode : 0600);
-    FILE *f = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)port_getpid(), ++tmp_seq, s->seq);
+    FILE *f = port_fopen_new(tmp, mode ? mode : 0600);
     if (!f) {
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    fchmod(wfd, mode);
+    port_fchmod_fd(port_fd(f), mode);
     size_t clen = strlen(content);
     if (fwrite(content, 1, clen, f) != clen) {
       fclose(f);
-      unlink(tmp);
+      port_unlink(tmp);
       api_fail(s, "internal", "write failed");
       return;
     }
     if (fclose(f) != 0) {
-      unlink(tmp);
+      port_unlink(tmp);
       api_fail(s, "internal", "close failed");
       return;
     }
-    if (rename(tmp, target) != 0) {
-      unlink(tmp);
+    if (port_rename(tmp, target) != 0) {
+      port_unlink(tmp);
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    if (stat(target, &st) != 0) {
+    if (port_stat(target, &st) != 0) {
       api_fail(s, "internal", "stat after write failed");
       return;
     }
@@ -2234,31 +2166,31 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     out[w] = '\0';
     char tmp[PATH_MAX + 96];
     static unsigned long edit_seq = 0;
-    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)getpid(), ++edit_seq, s->seq);
-    int efd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, st.st_mode & 0777);
-    FILE *wf = efd >= 0 ? fdopen(efd, "wb") : NULL;
+    snprintf(tmp, sizeof(tmp), "%s.dshnc-%ld-%lu-%ld.tmp", target, (long)port_getpid(), ++edit_seq, s->seq);
+    unsigned fmode = st.mode;
+    FILE *wf = port_fopen_new(tmp, fmode);
     if (!wf) {
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    fchmod(efd, st.st_mode & 0777);
+    port_fchmod_fd(port_fd(wf), fmode);
     if (fwrite(out, 1, w, wf) != w) {
       fclose(wf);
-      unlink(tmp);
+      port_unlink(tmp);
       api_fail(s, "internal", "write failed");
       return;
     }
     if (fclose(wf) != 0) {
-      unlink(tmp);
+      port_unlink(tmp);
       api_fail(s, "internal", "close failed");
       return;
     }
-    if (rename(tmp, target) != 0) {
-      unlink(tmp);
+    if (port_rename(tmp, target) != 0) {
+      port_unlink(tmp);
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    stat(target, &st);
+    port_stat(target, &st);
     file_version(&st, version, sizeof(version));
     jbuf_t t;
     jb_init_arena(&t, &s->arena, 512);
@@ -2274,13 +2206,15 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "not_found", "no such directory");
       return;
     }
-    if (!S_ISDIR(st.st_mode)) {
+    if (!st.is_dir) {
       api_fail(s, "bad_args", "this is a file, not a directory");
       return;
     }
-    DIR *d = opendir(target);
-    if (!d) {
-      api_fail(s, "internal", strerror(errno));
+    uv_fs_t sreq;
+    int nentries = uv_fs_scandir(s->p->loop, &sreq, target, 0, NULL);
+    if (nentries < 0) {
+      api_fail(s, "internal", uv_strerror(nentries));
+      uv_fs_req_cleanup(&sreq);
       return;
     }
     jbuf_t t;
@@ -2289,27 +2223,26 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     jb_json_str(&t, target);
     jb_puts(&t, ",\"entries\":[");
     int first = 1;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL) {
-      if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    uv_dirent_t de;
+    while (uv_fs_scandir_next(&sreq, &de) == 0) {
+      if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
       char full[PATH_MAX];
-      snprintf(full, sizeof(full), "%s/%s", target, de->d_name);
-      struct stat es;
-      int ok = stat(full, &es) == 0;
+      snprintf(full, sizeof(full), "%s/%s", target, de.name);
+      port_stat_t es;
+      int ok = port_stat(full, &es) == 0;
       if (!first) jb_puts(&t, ",");
       first = 0;
       jb_puts(&t, "{\"name\":");
-      jb_json_str(&t, de->d_name);
+      jb_json_str(&t, de.name);
       jb_puts(&t, ",\"type\":");
-      jb_json_str(&t, ok && S_ISDIR(es.st_mode) ? "dir" : "file");
+      jb_json_str(&t, ok && es.is_dir ? "dir" : "file");
       if (ok) {
-        long long ms = (long long)es.st_mtim.tv_sec * 1000 + es.st_mtim.tv_nsec / 1000000;
-        jb_printf(&t, ",\"size\":%lld,\"mtime\":%lld}", (long long)es.st_size, ms);
+        jb_printf(&t, ",\"size\":%lld,\"mtime\":%lld}", es.size, es.mtime_ms);
       } else {
         jb_puts(&t, ",\"size\":null,\"mtime\":null}");
       }
     }
-    closedir(d);
+    uv_fs_req_cleanup(&sreq);
     jb_puts(&t, "]}");
     api_text(s, t.data ? t.data : "{}");
     return;
@@ -2329,9 +2262,8 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
     } else {
       char version[64];
       file_version(&st, version, sizeof(version));
-      long long ms = (long long)st.st_mtim.tv_sec * 1000 + st.st_mtim.tv_nsec / 1000000;
       jb_printf(&t, ",\"exists\":true,\"type\":\"%s\",\"size\":%lld,\"mtime\":%lld,\"version\":",
-                S_ISDIR(st.st_mode) ? "dir" : "file", (long long)st.st_size, ms);
+                st.is_dir ? "dir" : "file", st.size, st.mtime_ms);
       jb_json_str(&t, version);
       jb_puts(&t, "}");
     }
@@ -2352,13 +2284,9 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
         api_fail(s, "path_denied", err2);
         return;
       }
-      file_mkdirs(dir);
-      if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
-        api_fail(s, "internal", strerror(errno));
-        return;
-      }
+      port_mkdirs(dir);
       const char *mode = json_str(json_obj_get(args, "mode"), NULL);
-      if (mode && *mode) chmod(dir, (mode_t)strtol(mode, NULL, 8) & 0777);
+      if (mode && *mode) port_chmod(dir, (unsigned)strtol(mode, NULL, 8) & 0777);
       jbuf_t t;
       jb_init_arena(&t, &s->arena, 512);
       jb_puts(&t, "{\"path\":"); jb_json_str(&t, canon);
@@ -2373,7 +2301,7 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "not_found", "no such file");
       return;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (st.is_dir) {
       api_fail(s, "bad_args", "this is a directory");
       return;
     }
@@ -2464,12 +2392,12 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
 
   char url[1400];
   if (strcmp(method, "copyFromDevice") == 0) {
-    struct stat st;
-    if (stat(target, &st) != 0) {
+    port_stat_t st;
+    if (port_stat(target, &st) != 0) {
       api_fail(s, "not_found", "no such file");
       return;
     }
-    if (S_ISDIR(st.st_mode)) {
+    if (st.is_dir) {
       api_fail(s, "bad_args", "this is a directory");
       return;
     }
@@ -2480,13 +2408,13 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
     }
     s->is_transfer = 1;
     s->transfer_file = f;
-    s->transfer_size = (size_t)st.st_size;
+    s->transfer_size = (size_t)st.size;
     char q[128];
     snprintf(q, sizeof(q), "/v1/upload-file?seq=%ld", s->seq);
     url_join(url, sizeof(url), p->app->cfg.server, q);
     char modebuf[32];
     if (s->transfer_mode[0]) snprintf(modebuf, sizeof(modebuf), "%s", s->transfer_mode);
-    else snprintf(modebuf, sizeof(modebuf), "%o", (unsigned)(st.st_mode & 0777));
+    else snprintf(modebuf, sizeof(modebuf), "%o", (unsigned)(st.mode));
     log_info("command seq=%ld: copyFromDevice %s (%zu bytes)", s->seq, target, s->transfer_size);
     if (!curlu_upload(p->net, url, p->app->cfg.token, f, s->transfer_size, modebuf, on_transfer_done, s)) {
       fclose(f);
@@ -2498,14 +2426,12 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
   if (strcmp(method, "copyToDevice") == 0) {
     snprintf(s->transfer_part, sizeof(s->transfer_part), "%s.inprogress", target);
     file_mkdirs(s->transfer_part);
-    int pfd = open(s->transfer_part, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    FILE *f = pfd >= 0 ? fdopen(pfd, "wb") : NULL;
+    port_unlink(s->transfer_part);
+    FILE *f = port_fopen_new(s->transfer_part, 0600);
     if (!f) {
-      if (pfd >= 0) close(pfd);
       api_fail(s, "internal", strerror(errno));
       return;
     }
-    fchmod(pfd, 0600);
     s->is_transfer = 2;
     s->transfer_file = f;
     char q[128];
@@ -2515,7 +2441,7 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
     if (!curlu_download(p->net, url, p->app->cfg.token, f, on_transfer_done, s)) {
       fclose(f);
       s->transfer_file = NULL;
-      unlink(s->transfer_part);
+      port_unlink(s->transfer_part);
       api_fail(s, "transfer_failed", "cannot start the download");
     }
     return;
@@ -2529,12 +2455,12 @@ static void on_transfer_done(curlu_req_t *req, long status, const char *body, si
   proto_t *p = s->p;
   s->transfer_file = NULL; /* closed by the transport */
   if (error) {
-    if (s->is_transfer == 2 && s->transfer_part[0]) unlink(s->transfer_part);
+    if (s->is_transfer == 2 && s->transfer_part[0]) port_unlink(s->transfer_part);
     transfer_fail_from_body(s, 0, NULL, 0, error);
     return;
   }
   if (status != 200) {
-    if (s->is_transfer == 2 && s->transfer_part[0]) unlink(s->transfer_part);
+    if (s->is_transfer == 2 && s->transfer_part[0]) port_unlink(s->transfer_part);
     transfer_fail_from_body(s, status, body, len, NULL);
     return;
   }
@@ -2555,24 +2481,24 @@ static void on_transfer_done(curlu_req_t *req, long status, const char *body, si
   char expected[65];
   curlu_req_x_sha256(req, expected, sizeof(expected));
   if (expected[0] && strcmp(expected, hash) != 0) {
-    unlink(s->transfer_part);
+    port_unlink(s->transfer_part);
     char msg[256];
     snprintf(msg, sizeof(msg), "sha256 mismatch: expected %s, got %s", expected, hash);
     api_fail(s, "hash_mismatch", msg);
     return;
   }
-  struct stat st;
-  if (stat(s->transfer_part, &st) != 0) {
+  port_stat_t st;
+  if (port_stat(s->transfer_part, &st) != 0) {
     api_fail(s, "internal", "the downloaded file disappeared");
     return;
   }
-  mode_t fmode = 0600;
-  struct stat existing;
-  if (stat(s->transfer_target, &existing) == 0) fmode = existing.st_mode & 0777;
-  if (s->transfer_mode[0]) fmode = (mode_t)(strtol(s->transfer_mode, NULL, 8) & 0777);
-  chmod(s->transfer_part, fmode);
-  if (rename(s->transfer_part, s->transfer_target) != 0) {
-    unlink(s->transfer_part);
+  unsigned fmode = 0600;
+  port_stat_t existing;
+  if (port_stat(s->transfer_target, &existing) == 0) fmode = existing.mode & 0777;
+  if (s->transfer_mode[0]) fmode = (unsigned)(strtol(s->transfer_mode, NULL, 8) & 0777);
+  port_chmod(s->transfer_part, fmode);
+  if (port_rename(s->transfer_part, s->transfer_target) != 0) {
+    port_unlink(s->transfer_part);
     api_fail(s, "internal", strerror(errno));
     return;
   }
@@ -2581,7 +2507,7 @@ static void on_transfer_done(curlu_req_t *req, long status, const char *body, si
   jbuf_t t;
   jb_init_arena(&t, &s->arena, 512);
   jb_puts(&t, "{\"path\":"); jb_json_str(&t, abs);
-  jb_printf(&t, ",\"bytes\":%lld,\"sha256\":", (long long)st.st_size);
+  jb_printf(&t, ",\"bytes\":%lld,\"sha256\":", st.size);
   jb_json_str(&t, hash);
   jb_puts(&t, "}");
   if (t.oom) api_fail(s, "internal", "arena exhausted");
@@ -2881,10 +2807,18 @@ static void pipe_spawn(slot_t *s, int dir) {
   uv_loop_t *loop = p->loop;
   /* the sandbox applies to pipes too: same profile as exec */
   int sandboxed = s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0;
+  if (sandboxed && !port_sandbox_supported()) {
+    s->proc_exited = 1;
+    s->err_closed = 1;
+    s->out_closed = 1;
+    s->exit_status = 127;
+    pipe_try_finish(s);
+    return;
+  }
   char roots_p[16][1024];
   int rp = 0;
   if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_p, 16, &rp, 0);
-  int cap = 16 + rp * 3 + 8;
+  int cap = 16 + rp * 3 + 12;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
   if (!argv) {
     s->proc_exited = 1;
@@ -2920,9 +2854,9 @@ static void pipe_spawn(slot_t *s, int dir) {
     }
     argv[ac++] = (char *)"--";
   }
-  argv[ac++] = (char *)"/bin/sh";
-  argv[ac++] = (char *)"-c";
-  argv[ac++] = s->command;
+  const char *shell[6];
+  int shell_n = port_shell_argv(s->command, shell);
+  for (int k = 0; k < shell_n; k++) argv[ac++] = (char *)shell[k];
   argv[ac] = NULL;
   uv_process_options_t opts;
   memset(&opts, 0, sizeof(opts));
@@ -2931,9 +2865,7 @@ static void pipe_spawn(slot_t *s, int dir) {
   opts.exit_cb = on_pipe_exit;
   opts.flags = UV_PROCESS_DETACHED;
   if (s->has_cwd && !sandboxed) opts.cwd = s->cwd;
-#ifndef _WIN32
   opts.env = slot_env_build(s, NULL, 0);
-#endif
   uv_stdio_container_t stdio[3];
   memset(stdio, 0, sizeof(stdio));
   stdio[0].flags = UV_IGNORE;
@@ -3075,9 +3007,7 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
 /* ── job: long running processes with an output ring ─────────────────── */
 
 static long long wall_ms(void) {
-  struct timeval tv;
-  gettimeofday(&tv, NULL);
-  return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+  return port_now_ms();
 }
 
 static const char *signal_name(int sig) {
@@ -3315,12 +3245,17 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       }
     }
 
-    /* the job starts the same way as exec: /bin/sh -c, under bwrap when asked */
+    /* the job starts the same way as exec: the shell -c, under bwrap when asked */
     int sandboxed = strcmp(mode, "full") != 0;
+    if (sandboxed && !port_sandbox_supported()) {
+      j->used = 0;
+      api_fail(s, "sandbox_unavailable", "this platform has no sandbox: only mode full can run");
+      return;
+    }
     char roots_j[16][1024];
     int rj = 0;
     if (sandboxed && strcmp(mode, "rw") == 0) collect_roots(p, roots_j, 16, &rj, 0);
-    int cap = 16 + rj * 3 + 8;
+    int cap = 16 + rj * 3 + 12;
     char **argv = calloc((size_t)cap, sizeof(char *));
     char *argv_owned[8];
     int ac = 0;
@@ -3351,9 +3286,9 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       }
       argv[ac++] = (char *)"--";
     }
-    argv[ac++] = (char *)"/bin/sh";
-    argv[ac++] = (char *)"-c";
-    argv[ac++] = (char *)command;
+    const char *shell[6];
+    int shell_n = port_shell_argv(command, shell);
+    for (int k = 0; k < shell_n; k++) argv[ac++] = (char *)shell[k];
     argv[ac] = NULL;
     (void)argv_owned;
 
@@ -3567,6 +3502,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->term_signal = 0;
   s->timed_out = 0;
   s->spawn_failed = 0;
+  s->sandbox_unsupported = 0;
   s->done = 0;
   s->open_handles = 0;
   s->result_body = NULL;

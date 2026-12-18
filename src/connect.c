@@ -20,6 +20,7 @@
 #include "json.h"
 #include "log.h"
 #include "mem.h"
+#include "port.h"
 
 #define RESPONSE_MAX (64 * 1024)
 
@@ -253,21 +254,20 @@ static int config_set_key(const char *path, const char *key, const char *value, 
 
   char tmp[1200];
   snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  struct stat st_old;
-  mode_t mode = (stat(path, &st_old) == 0) ? (st_old.st_mode & 0777) : 0600;
-  int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode);
-  FILE *w = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
+  port_stat_t st_old;
+  unsigned mode = (port_stat(path, &st_old) == 0) ? (st_old.mode & 0777) : 0600;
+  port_unlink(tmp);
+  FILE *w = port_fopen_new(tmp, mode);
   if (!w) {
-    if (wfd >= 0) close(wfd);
     snprintf(err, errsz, "cannot write %s", tmp);
     jb_free(&out);
     return -1;
   }
-  fchmod(wfd, mode);
+  port_fchmod_fd(port_fd(w), mode);
   if (out.data) fwrite(out.data, 1, out.len, w);
   fclose(w);
   jb_free(&out);
-  if (rename(tmp, path) != 0) {
+  if (port_rename(tmp, path) != 0) {
     snprintf(err, errsz, "cannot replace %s", path);
     return -1;
   }
@@ -358,19 +358,17 @@ static int credentials_save(const char *path, const char *url, const char *token
   }
   char tmp[1200];
   snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-  int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  FILE *w = wfd >= 0 ? fdopen(wfd, "wb") : NULL;
+  port_unlink(tmp);
+  FILE *w = port_fopen_new(tmp, 0600);
   if (!w) {
-    if (wfd >= 0) close(wfd);
     snprintf(err, errsz, "cannot write %s", tmp);
     jb_free(&out);
     return -1;
   }
-  fchmod(wfd, 0600);
   if (out.data) fwrite(out.data, 1, out.len, w);
   fclose(w);
   jb_free(&out);
-  if (rename(tmp, path) != 0) {
+  if (port_rename(tmp, path) != 0) {
     snprintf(err, errsz, "cannot replace %s", path);
     return -1;
   }

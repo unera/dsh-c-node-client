@@ -33,9 +33,10 @@ int backing_init(const char *path, size_t total, char *err, size_t errsz) {
     snprintf(err, errsz, "cannot create %s (error %lu)", path, (unsigned long)GetLastError());
     return -1;
   }
+  if (total > 0x7fffffffULL) total = 0x7fffffffULL;
   LARGE_INTEGER sz;
   sz.QuadPart = (LONGLONG)total;
-  if (!SetFilePointerEx(file, sz, NULL, FILE_BEGIN) || !SetFileEnd(file)) {
+  if (!SetFilePointerEx(file, sz, NULL, FILE_BEGIN) || !SetEndOfFile(file)) {
     snprintf(err, errsz, "cannot size %s (error %lu)", path, (unsigned long)GetLastError());
     CloseHandle(file);
     return -1;
