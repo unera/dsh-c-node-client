@@ -148,7 +148,12 @@ pkg-config`. Windows: `vcpkg install --triplet x64-windows-static` and configure
 with the vcpkg toolchain (see `.github/workflows/ci.yml`).
 
 CI builds Linux, macOS and Windows binaries and uploads them as workflow
-artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64).
+artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64); a
+tag `v*` publishes them as GitHub release assets
+(https://github.com/unera/dsh-c-node-client/releases). The Windows build is a
+MinGW one and ships the DLLs it needs next to the exe; it runs commands through
+PowerShell, has no sandbox (only mode `full`), and its control API defaults to
+loopback TCP. macOS has no sandbox without `bwrap` (mode `full` works).
 
 Dependencies: libuv, libyaml (`yaml.h`) and libcurl (8.11+ for `curl_ws_*`).
 
