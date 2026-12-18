@@ -221,6 +221,7 @@ static void schedule_retry(proto_t *p, long ms);
 static void schedule_ping(proto_t *p);
 static void note_seen(proto_t *p);
 static void reset_generation(proto_t *p, const char *why);
+static void stale_instance_exit(proto_t *p, const char *where);
 static void on_ping_timer(uv_timer_t *timer);
 static void result_done(curlu_req_t *req, long status, const char *body, size_t len,
                         const char *error, void *ud);
@@ -548,11 +549,8 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
       schedule_retry(p, 0);
       return;
     }
-    /* client-epoch-stale: this connection is older than one the server already
-       knows. Every announce is a new connection, so the next one raises our
-       counter and will pass. */
     if (code && strcmp(code, "client-epoch-stale") == 0) {
-      schedule_retry(p, 0);
+      stale_instance_exit(p, "announce");
       return;
     }
     p->backoff_ms = p->backoff_ms ? (p->backoff_ms * 2 > 30000 ? 30000 : p->backoff_ms * 2) : 1000;
@@ -629,6 +627,16 @@ static void do_announce(proto_t *p) {
     log_warn("announce: cannot start the request");
     schedule_retry(p, 1000);
   }
+}
+
+/* Another instance of this node has a higher client_epoch: we are the old one
+   and must not push it out. The same reaction as 4001 `replaced`: leave. */
+static void stale_instance_exit(proto_t *p, const char *where) {
+  log_error("%s: client_epoch %ld is stale (another instance of this node is newer) — stopping",
+            where, p->app->client_epoch);
+  p->suppressed = 1;
+  p->draining = 1;
+  uv_stop(p->loop);
 }
 
 /* ── WebSocket ───────────────────────────────────────────────────────── */
@@ -714,8 +722,16 @@ static void ws_on_close(void *ud, int code, const char *reason) {
     uv_stop(p->loop);
     return;
   }
-  if (code == 4409 || code == 4001) {
-    reset_generation(p, code == 4409 ? "4409" : "client-epoch");
+  if (code == 4409) {
+    reset_generation(p, "4409");
+    return;
+  }
+  if (code == 4001 && reason && strcmp(reason, "client-epoch") == 0) {
+    stale_instance_exit(p, "ws");
+    return;
+  }
+  if (code == 4001) {
+    reset_generation(p, "4001");
     return;
   }
   schedule_retry(p, 1000);
@@ -3716,6 +3732,10 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
       if (c && c->type == J_STR) code = c->str;
     }
     log_warn("commands: 409 %s", code ? code : "");
+    if (code && strcmp(code, "client-epoch-stale") == 0) {
+      stale_instance_exit(p, "commands");
+      return;
+    }
     char codebuf[64];
     snprintf(codebuf, sizeof(codebuf), "%s", code ? code : "409");
     reset_generation(p, codebuf);
