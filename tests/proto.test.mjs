@@ -381,7 +381,7 @@ test('a sandboxed command runs under bwrap: ro reads, rw writes only inside the 
   const res1 = await r1
   assert.strictEqual(res1.ok, true)
   assert.match(res1.results[0].text, /^insidedenied-etc/)
-  assert.match(res1.results[1].text, /Read-only file system/)
+  assert.ok(res1.results[1].text.startsWith('[stderr] ') && res1.results[1].text.length > 12)
   const report = JSON.parse(res1.results.at(-1).text)
   assert.strictEqual(report.sandbox.mode, 'rw')
   assert.strictEqual(report.sandbox.enforcement, 'bwrap')
@@ -1661,7 +1661,7 @@ test('a stale client_epoch makes the old instance exit', async (t) => {
 })
 
 
-test('job inherits the C locale like exec does', async (t) => {
+test('commands inherit the daemon environment and locale (no forced C locale)', async (t) => {
   const fake = await new FakeNode().start(t)
   const home = makeHome(t, fake)
   const { ready } = startClient(t, home)
@@ -1679,7 +1679,8 @@ test('job inherits the C locale like exec does', async (t) => {
   const st = JSON.parse((await call(911, 'start', { command: 'printf "%s|%s" "$LC_ALL" "$LANG"' })).results[0].text)
   await sleep(300)
   const o = JSON.parse((await call(912, 'output', { id: st.id })).results[0].text)
-  assert.strictEqual(o.stdout, 'C|C')
+  const want = `${process.env.LC_ALL ?? ''}|${process.env.LANG ?? ''}`
+  assert.strictEqual(o.stdout, want)
 })
 
 test('files-transfer: mode must be an octal string, not silently chmod 0', async (t) => {

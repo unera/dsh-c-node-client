@@ -1153,9 +1153,10 @@ static void on_slot_timeout(uv_timer_t *timer) {
 static void on_stdin_written(uv_write_t *req, int status);
 
 /**
- * The child inherits the environment with LC_ALL/LANG forced to C (the JS client
- * does the same: a kernel refusal must come in English — the denial signatures
- * are matched on that text; raw bytes of UTF-8 output are not affected).
+ * The child inherits the daemon's environment as it is (locale included) plus
+ * the caller's extra entries (the approval tool needs its DSHNC_APPROVAL_*
+ * variables). Nothing is forced to C any more: the node no longer classifies
+ * sandbox refusals by parsing the command's stderr text.
  */
 static char **slot_env_build(slot_t *s, const char *const *extra, int extra_count) {
 #ifdef _WIN32
@@ -1164,46 +1165,36 @@ static char **slot_env_build(slot_t *s, const char *const *extra, int extra_coun
   if (block) {
     const char *q = block;
     while (*q) {
-      if (strncmp(q, "LC_ALL=", 7) != 0 && strncmp(q, "LANG=", 5) != 0) count++;
+      count++;
       q += strlen(q) + 1;
     }
   }
-  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 3));
+  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 1));
   if (env) {
     int i = 0;
     if (block) {
       const char *q = block;
       while (*q) {
         size_t n = strlen(q);
-        if (strncmp(q, "LC_ALL=", 7) != 0 && strncmp(q, "LANG=", 5) != 0) {
-          char *copy = arena_alloc(&s->arena, n + 1);
-          if (copy) memcpy(copy, q, n + 1);
-          env[i++] = copy;
-        }
+        char *copy = arena_alloc(&s->arena, n + 1);
+        if (copy) memcpy(copy, q, n + 1);
+        env[i++] = copy;
         q += n + 1;
       }
       FreeEnvironmentStringsA(block);
     }
     for (int k = 0; k < extra_count; k++) env[i++] = arena_strdup(&s->arena, extra[k]);
-    env[i++] = arena_strdup(&s->arena, "LC_ALL=C");
-    env[i++] = arena_strdup(&s->arena, "LANG=C");
     env[i] = NULL;
   }
   return env;
 #else
   int count = 0;
   for (char **e = environ; *e; e++) count++;
-  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 4));
+  char **env = arena_alloc(&s->arena, sizeof(char *) * (size_t)(count + extra_count + 1));
   if (!env) return NULL;
   int i = 0;
-  for (char **e = environ; *e; e++) {
-    if (strncmp(*e, "LC_ALL=", 7) == 0 || strncmp(*e, "LANG=", 5) == 0 ||
-        strncmp(*e, "LC_CTYPE=", 9) == 0 || strncmp(*e, "LC_MESSAGES=", 12) == 0) continue;
-    env[i++] = *e;
-  }
+  for (char **e = environ; *e; e++) env[i++] = *e;
   for (int k = 0; k < extra_count; k++) env[i++] = (char *)extra[k];
-  env[i++] = arena_strdup(&s->arena, "LC_ALL=C");
-  env[i++] = arena_strdup(&s->arena, "LANG=C");
   env[i] = NULL;
   return env;
 #endif
