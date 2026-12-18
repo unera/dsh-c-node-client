@@ -385,8 +385,7 @@ test('a sandboxed command runs under bwrap: ro reads, rw writes only inside the 
   const report = JSON.parse(res1.results.at(-1).text)
   assert.strictEqual(report.sandbox.mode, 'rw')
   assert.strictEqual(report.sandbox.enforcement, 'bwrap')
-  assert.strictEqual(report.sandbox.denied, true)
-  assert.strictEqual(report.sandbox.signature, 'read-only file system')
+  assert.strictEqual(report.sandbox.denied, undefined)
   assert.strictEqual(report.sandbox.runnerFailure, false)
 
   // ro: even the root is read-only

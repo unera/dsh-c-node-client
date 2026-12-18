@@ -137,9 +137,19 @@ typedef struct slot {
   uv_pipe_t out_pipe;
   uv_pipe_t err_pipe;
   uv_pipe_t in_pipe;
+  uv_pipe_t status_pipe; /* bwrap --json-status-fd 3: structured runner status */
   int in_open;
+  int want_status;
+  int status_open;
+  int status_closed;
+  int status_has_exit;
+  int status_exit_code;
+  int status_has_child;
+  char status_buf[4096];
+  size_t status_len;
   char rd_out[4096]; /* fixed read buffers: one chunk per stream, no per-read alloc */
   char rd_err[4096];
+  char rd_status[4096];
   uv_timer_t timer;
   int proc_open;
   int out_open;
@@ -230,6 +240,8 @@ static void slot_close_handles(slot_t *s);
 static void state_save(proto_t *p);
 static void state_load(proto_t *p);
 static void slot_answer_static(slot_t *s, const char *body);
+static void on_slot_status_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf);
+static void on_slot_status_data(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf);
 static void slot_kill(slot_t *s, int sig);
 static int canonical_path(const char *input, char *out, size_t sz);
 static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, int allow_root);
@@ -863,6 +875,11 @@ static void slot_close_handles(slot_t *s) {
     s->in_open = 0;
     uv_close((uv_handle_t *)&s->in_pipe, on_slot_handle_closed);
   }
+  if (s->status_open) {
+    s->status_open = 0;
+    uv_close((uv_handle_t *)&s->status_pipe, on_slot_handle_closed);
+  }
+  s->status_closed = 1;
   if (s->pipe_stdin_open) s->pipe_stdin_open = 0;
   if (s->proc_open) {
     s->proc_open = 0;
@@ -980,33 +997,17 @@ static void slot_build_result(slot_t *s) {
     jb_json_str(&report, cwd);
     const char *smode = s->sandbox_mode[0] ? s->sandbox_mode : "full";
     int enforced = strcmp(smode, "full") != 0;
-    /* classification like the JS client: the kernel's refusal signature in stderr
-       is what tells a policy denial from an ordinary command error */
-    char low[4096];
-    size_t ln = strlen(s->errout.data ? s->errout.data : "");
-    if (ln >= sizeof(low)) ln = sizeof(low) - 1;
-    for (size_t i = 0; i < ln; i++) {
-      char ch = s->errout.data[i];
-      low[i] = (ch >= 'A' && ch <= 'Z') ? (char)(ch - 'A' + 'a') : ch;
-    }
-    low[ln] = '\0';
-    const char *signature = NULL;
-    if (strstr(low, "read-only file system")) signature = "read-only file system";
-    else if (strstr(low, "permission denied")) signature = "permission denied";
-    else if (strstr(low, "operation not permitted")) signature = "operation not permitted";
-    int runner_failure = strstr(low, "bwrap: ") != NULL;
-    int denied = enforced && !runner_failure && signature != NULL;
+    /* runnerFailure is a fact from bwrap --json-status-fd: the sandbox never
+       reported the child's exit-code document (and we did not kill it ourselves).
+       Whether the command hit a sandbox refusal is not guessed from its stderr:
+       the model sees the command output and asks for a wider mode if it needs one. */
+    int runner_failure = enforced && s->want_status && !s->status_has_exit &&
+                         !s->timed_out && !s->cancelled && !s->term_signal;
     jb_puts(&report, ",\"sandbox\":{\"mode\":");
     jb_json_str(&report, smode);
     jb_puts(&report, ",\"enforcement\":");
     jb_json_str(&report, enforced ? "bwrap" : "none");
-    jb_printf(&report, ",\"denied\":%s,\"failed\":%s,\"runnerFailure\":%s,\"signature\":",
-              denied ? "true" : "false",
-              (s->exit_status != 0 || s->term_signal || s->timed_out) ? "true" : "false",
-              runner_failure ? "true" : "false");
-    if (denied) jb_json_str(&report, signature);
-    else jb_puts(&report, "null");
-    jb_puts(&report, "}");
+    jb_printf(&report, ",\"runnerFailure\":%s}", runner_failure ? "true" : "false");
     jb_puts(&report, "}");
     jb_json_str(&b, report.data ? report.data : "{}");
     jb_puts(&b, "}]}");
@@ -1056,6 +1057,7 @@ static void slot_report(slot_t *s) {
 static void slot_try_finish(slot_t *s) {
   if (s->done) return;
   if (!s->proc_exited || !s->out_closed || !s->err_closed) return;
+  if (s->want_status && !s->status_closed) return;
   s->done = 1;
   if (s->timer_open) {
     uv_timer_stop(&s->timer);
@@ -1225,7 +1227,7 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
   if (cwd && *cwd) opts.cwd = cwd;
   opts.env = env;
 
-  uv_stdio_container_t stdio[3];
+  uv_stdio_container_t stdio[4];
   memset(stdio, 0, sizeof(stdio));
   stdio[0].flags = UV_IGNORE;
   if (s->stdin_data) {
@@ -1239,8 +1241,12 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
   }
   stdio[2].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
   stdio[2].data.stream = (uv_stream_t *)&s->err_pipe;
+  if (s->want_status) {
+    stdio[3].flags = UV_CREATE_PIPE | UV_WRITABLE_PIPE;
+    stdio[3].data.stream = (uv_stream_t *)&s->status_pipe;
+  }
   opts.stdio = stdio;
-  opts.stdio_count = 3;
+  opts.stdio_count = s->want_status ? 4 : 3;
 
   uv_timer_init(loop, &s->timer);
   s->timer.data = s;
@@ -1262,6 +1268,12 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
     s->in_open = 1;
     s->open_handles++;
   }
+  if (s->want_status) {
+    uv_pipe_init(loop, &s->status_pipe, 0);
+    s->status_pipe.data = s;
+    s->status_open = 1;
+    s->open_handles++;
+  }
 
   int rc = uv_spawn(loop, &s->proc, &opts);
   if (rc != 0) {
@@ -1270,6 +1282,7 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
     s->proc_exited = 1;
     s->out_closed = 1;
     s->err_closed = 1;
+    s->status_closed = 1;
     slot_try_finish(s);
     return;
   }
@@ -1294,6 +1307,7 @@ static void slot_spawn(slot_t *s, char **argv, char **env, const char *cwd,
   }
   if (!s->is_approve) uv_read_start((uv_stream_t *)&s->out_pipe, on_slot_alloc, on_slot_pipe);
   uv_read_start((uv_stream_t *)&s->err_pipe, on_slot_alloc, on_slot_pipe);
+  if (s->want_status) uv_read_start((uv_stream_t *)&s->status_pipe, on_slot_status_alloc, on_slot_status_data);
   uv_timer_start(&s->timer, on_slot_timeout, (uint64_t)s->timeout_s * 1000, 0);
   s->timer_started = 1;
 }
@@ -1326,6 +1340,65 @@ static const char *effective_sandbox_mode(proto_t *p, const jval_t *cmd) {
   if (approved || strcmp(cfg->approver, "none") == 0) return want;
   const char *base = mode_valid(cfg->base) ? cfg->base : "rw";
   return mode_narrower(want, base);
+}
+
+static void on_slot_status_alloc(uv_handle_t *h, size_t suggested, uv_buf_t *buf) {
+  (void)suggested;
+  slot_t *s = h->data;
+  buf->base = s->rd_status;
+  buf->len = sizeof(s->rd_status);
+}
+
+/* bwrap writes JSON documents into the status fd: {"child-pid":…} once the
+   container is up and {"exit-code":…} when the child has finished. No exit-code
+   document means bwrap itself failed — that is the runner failure fact, no text. */
+static void slot_status_parse(slot_t *s) {
+  char *p = s->status_buf;
+  while (*p) {
+    char *nl = strchr(p, '\n');
+    if (nl) *nl = '\0';
+    char *line = p;
+    while (*line == ' ' || *line == '\t' || *line == '\r') line++;
+    if (*line == '{') {
+      const char *perr = NULL;
+      jval_t *doc = json_parse(&s->arena, line, &perr);
+      if (doc && doc->type == J_OBJ) {
+        const jval_t *ec = json_obj_get(doc, "exit-code");
+        if (ec && ec->type == J_NUM) {
+          s->status_has_exit = 1;
+          s->status_exit_code = (int)ec->num;
+        }
+        const jval_t *cp = json_obj_get(doc, "child-pid");
+        if (cp && cp->type == J_NUM) s->status_has_child = 1;
+      }
+    }
+    if (!nl) break;
+    p = nl + 1;
+  }
+}
+
+static void on_slot_status_data(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
+  slot_t *s = stream->data;
+  if (nread > 0) {
+    size_t room = sizeof(s->status_buf) - 1 - s->status_len;
+    size_t n = (size_t)nread < room ? (size_t)nread : room;
+    if (n) {
+      memcpy(s->status_buf + s->status_len, buf->base, n);
+      s->status_len += n;
+      s->status_buf[s->status_len] = '\0';
+    }
+    return;
+  }
+  if (nread < 0) {
+    uv_read_stop(stream);
+    s->status_closed = 1;
+    if (s->status_open) {
+      s->status_open = 0;
+      uv_close((uv_handle_t *)&s->status_pipe, on_slot_handle_closed);
+    }
+    slot_status_parse(s);
+    slot_try_finish(s);
+  }
 }
 
 static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int timeout_s,
@@ -1361,7 +1434,8 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
   char roots_pre[16][1024];
   int rcount_pre = 0;
   if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_pre, 16, &rcount_pre, 0);
-  int cap = 16 + rcount_pre * 3 + 12;
+  s->want_status = sandboxed;
+  int cap = 16 + rcount_pre * 3 + 16;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
   if (!argv) {
     s->spawn_failed = 1;
@@ -1378,6 +1452,8 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
       "--proc", "/proc", "--die-with-parent"
     };
     for (size_t i = 0; i < sizeof(pre) / sizeof(pre[0]); i++) argv[ac++] = (char *)pre[i];
+    argv[ac++] = (char *)"--json-status-fd";
+    argv[ac++] = (char *)"3";
     if (strcmp(s->sandbox_mode, "rw") == 0) {
       argv[ac++] = (char *)"--tmpfs";
       argv[ac++] = (char *)"/tmp";
@@ -3548,6 +3624,14 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->timed_out = 0;
   s->spawn_failed = 0;
   s->sandbox_unsupported = 0;
+  s->want_status = 0;
+  s->status_open = 0;
+  s->status_closed = 0;
+  s->status_has_exit = 0;
+  s->status_exit_code = 0;
+  s->status_has_child = 0;
+  s->status_len = 0;
+  s->status_buf[0] = '\0';
   s->done = 0;
   s->open_handles = 0;
   s->result_body = NULL;
