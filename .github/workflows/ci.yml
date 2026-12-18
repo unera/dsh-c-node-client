@@ -73,14 +73,11 @@ jobs:
           $vcvars = "C:\Program Files\Microsoft Visual Studio\18\Enterprise\VC\Auxiliary\Build\vcvars64.bat"
           cmd /c "`"$vcvars`" >nul && cl /nologo /P /I src /I third_party /I build\vcpkg_installed\x64-windows-static\include /Tc src\main.c"
           $lines = Get-Content main.i
-          Write-Host "total lines: $($lines.Count)"
-          $h = ($lines | Select-String -Pattern "int http_server_start" | Select-Object -First 1)
-          $u = ($lines | Select-String -Pattern "typedef struct uv_loop_s uv_loop_t" | Select-Object -First 1)
-          Write-Host "http_server_start at $($h.LineNumber); uv_loop_s typedef at $($u.LineNumber)"
-          Write-Host "--- markers ---"
-          Select-String -Path main.i -Pattern 'uv\.h|uv/win\.h|http\.h|uv_loop_s' | Select-Object -First 25 | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
-          Write-Host "--- around 343075 ---"
-          $lines[343060..343080] | ForEach-Object { $_ }
+          Write-Host "--- 186850..186960 ---"
+          for ($i=186850; $i -le 186960; $i++) { "${i}: $($lines[$i-1])" }
+          Write-Host "--- first uv_loop_t after line 186950? ---"
+          $m = Select-String -Path main.i -Pattern "uv_loop_t|UV_H" | Where-Object { $_.LineNumber -gt 186000 -and $_.LineNumber -lt 190000 } | Select-Object -First 12
+          $m | ForEach-Object { "$($_.LineNumber): $($_.Line.Trim())" }
       - name: build
         run: cmake --build build --config Release -j
       - uses: actions/upload-artifact@v4
