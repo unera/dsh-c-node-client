@@ -135,6 +135,14 @@ While draining the client does not ask for commands and does not send `state`
   enrollment (waits for approval in the admin panel); writes `server`, `id`,
   `name` into `config.yaml` and the token into `credentials.yaml`.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/unera/dsh-c-node-client/master/install.sh | bash -
+```
+
+Downloads the latest release binary for the current platform into `~/.local/bin`.
+
 ## Build
 
 ```sh
