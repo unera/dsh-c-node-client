@@ -57,22 +57,28 @@ jobs:
             mingw-w64-x86_64-libuv
             mingw-w64-x86_64-libyaml
             mingw-w64-x86_64-curl
-      - name: probe static libs
+      - name: build static libyaml
         shell: msys2 {0}
         run: |
-          ls -l /mingw64/lib/libcurl.a /mingw64/lib/libuv.a /mingw64/lib/libyaml.a 2>&1 || true
-          pkg-config --static --libs libcurl libuv yaml-0.1
+          git clone --depth 1 --branch 0.2.5 https://github.com/yaml/libyaml.git yaml-src
+          cmake -S yaml-src -B yaml-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_PREFIX="$PWD/yaml-prefix"
+          cmake --build yaml-build
+          cmake --install yaml-build
       - name: configure and build
         shell: msys2 {0}
         run: |
-          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc"
+          cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCDSHNC_YAML_STATIC_DIR="$PWD/yaml-prefix" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc"
           cmake --build build
       - name: collect
         shell: msys2 {0}
         run: |
           mkdir -p dist
           cp build/c-dshnc.exe dist/
-          for dll in $(ldd build/c-dshnc.exe | grep '/mingw64/' | awk '{print $3}'); do
+          file build/c-dshnc.exe || true
+          ldd build/c-dshnc.exe || true
+          for dll in $(ldd build/c-dshnc.exe 2>/dev/null | grep '/mingw64/' | awk '{print $3}'); do
             cp "$dll" dist/
           done
           ls -l dist/
