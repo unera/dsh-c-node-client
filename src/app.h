@@ -14,7 +14,7 @@
 #include "config.h"
 
 #ifndef CDSHNC_VERSION
-#define CDSHNC_VERSION "0.1.8"
+#define CDSHNC_VERSION "0.1.9"
 #endif
 
 typedef struct app {

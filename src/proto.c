@@ -1622,13 +1622,18 @@ static void slot_start_approve(slot_t *s, const jval_t *cmd) {
     return;
   }
 
+  int timeout_s = p->app->cfg.approval_ttl_seconds > 0 ? p->app->cfg.approval_ttl_seconds : 86400;
+  if (tv && tv->type == J_NUM && (long)tv->num > 0) timeout_s = (int)tv->num;
+  char ttl_buf[64];
+  snprintf(ttl_buf, sizeof(ttl_buf), "%d", timeout_s);
+
   /* environment for the tool: identifiers through which it can remember a
      standing answer ("until the end of the session/question") */
   const char *const env_keys[] = {
     "DSHNC_APPROVAL_ID", "DSHNC_APPROVAL_MODE", "DSHNC_SESSION", "DSHNC_QUESTION",
     "DSHNC_CALL", "DSHNC_APPROVAL_FOR", "DSHNC_APPROVAL_FOR_NAME", "DSHNC_APPROVAL_ABOUT"
   };
-  const char *vals[8];
+  const char *vals[9];
   (void)env_keys;
   vals[0] = idbuf;
   vals[1] = mode;
@@ -1638,30 +1643,70 @@ static void slot_start_approve(slot_t *s, const jval_t *cmd) {
   vals[5] = forbuf;
   vals[6] = fname;
   vals[7] = about;
-  const char *names[8] = {
+  vals[8] = ttl_buf;
+  const char *names[9] = {
     "DSHNC_APPROVAL_ID=", "DSHNC_APPROVAL_MODE=", "DSHNC_SESSION=", "DSHNC_QUESTION=",
-    "DSHNC_CALL=", "DSHNC_APPROVAL_FOR=", "DSHNC_APPROVAL_FOR_NAME=", "DSHNC_APPROVAL_ABOUT="
+    "DSHNC_CALL=", "DSHNC_APPROVAL_FOR=", "DSHNC_APPROVAL_FOR_NAME=", "DSHNC_APPROVAL_ABOUT=",
+    "DSHNC_APPROVAL_TIMEOUT="
   };
-  const char *extra[8];
-  char *extra_buf[8];
-  for (int i = 0; i < 8; i++) {
+  const char *extra[9];
+  char *extra_buf[9];
+  int nin = 9;
+  for (int i = 0; i < nin; i++) {
     size_t n = strlen(names[i]) + strlen(vals[i]) + 1;
     char *e = arena_alloc(&s->arena, n);
     if (e) snprintf(e, n, "%s%s", names[i], vals[i]);
     extra_buf[i] = e;
     extra[i] = e;
   }
-  char **env = slot_env_build(s, extra, 8);
+  char **env = slot_env_build(s, extra, nin);
 
   const char *tmpl = p->app->cfg.approval_command;
+  if (strcmp(tmpl, "builtin") == 0) {
+    /* the built-in FLTK dialog lives in c-dshnc-gui next to this binary (or on PATH) */
+    char exe[2048] = "";
+    size_t en = sizeof(exe);
+    if (uv_exepath(exe, &en) != 0) exe[0] = '\0';
+    char gui_path[2200] = "c-dshnc-gui";
+    char *slash = exe[0] ? strrchr(exe, '/') : NULL;
+#ifdef _WIN32
+    char *bslash = exe[0] ? strrchr(exe, '\\') : NULL;
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    if (slash) {
+      *slash = '\0';
+      snprintf(gui_path, sizeof(gui_path), "%s%sc-dshnc-gui%s", exe,
+#ifdef _WIN32
+               "\\",
+#else
+               "/",
+#endif
+#ifdef _WIN32
+               ".exe"
+#else
+               ""
+#endif
+      );
+    }
+    char *gargv[3];
+    gargv[0] = arena_strdup(&s->arena, gui_path);
+    gargv[1] = arena_strdup(&s->arena, "--approve");
+    gargv[2] = NULL;
+    if (!gargv[0] || !gargv[1]) {
+      slot_answer_static(s, OOM_RESULT);
+      return;
+    }
+    s->timeout_s = timeout_s;
+    log_info("command seq=%ld: approve (builtin, timeout=%ds)", s->seq, timeout_s);
+    slot_spawn(s, gargv, env, NULL, payload.data ? payload.data : "{}", payload.len);
+    return;
+  }
   int has_placeholder = strstr(tmpl, "%s") != NULL;
   char **argv = NULL;
   if (!split_args(s, tmpl, prompt, has_placeholder, &argv)) {
     slot_answer_static(s, "{\"ok\":true,\"code\":\"failed\",\"message\":\"failed\",\"results\":[{\"type\":\"text\",\"text\":\"{\\\"approved\\\":false,\\\"outcome\\\":\\\"failed\\\"}\"}]}");
     return;
   }
-  int timeout_s = p->app->cfg.approval_ttl_seconds > 0 ? p->app->cfg.approval_ttl_seconds : 86400;
-  if (tv && tv->type == J_NUM && (long)tv->num > 0) timeout_s = (int)tv->num;
   s->timeout_s = timeout_s;
   log_info("command seq=%ld: approve (timeout=%ds)", s->seq, timeout_s);
   /* %s in the template: the text goes into the argument, JSON to stdin;

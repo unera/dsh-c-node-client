@@ -9,16 +9,18 @@ base="https://github.com/${repo}/releases/latest/download"
 os="$(uname -s)"
 arch="$(uname -m)"
 dest_name="c-dshnc"
+gui_name="c-dshnc-gui"
+asset_gui=""
 case "$os" in
   Linux)
     case "$arch" in
-      x86_64|amd64) asset="c-dshnc-linux-x64" ;;
+      x86_64|amd64) asset="c-dshnc-linux-x64"; asset_gui="c-dshnc-gui-linux-x64" ;;
       *) echo "install.sh: no prebuilt binary for Linux $arch (only x86_64)" >&2; exit 1 ;;
     esac
     ;;
   Darwin)
     case "$arch" in
-      arm64|aarch64) asset="c-dshnc-macos-arm64" ;;
+      arm64|aarch64) asset="c-dshnc-macos-arm64"; asset_gui="c-dshnc-gui-macos-arm64" ;;
       *) echo "install.sh: no prebuilt binary for macOS $arch (only arm64)" >&2; exit 1 ;;
     esac
     ;;
@@ -55,6 +57,19 @@ mv -f "$tmp" "$dest"
 trap - EXIT
 
 echo "installed ${dest}"
+
+if [ -n "$asset_gui" ]; then
+  gdest="${bindir}/${gui_name}"
+  gtmp="${gdest}.tmp.$$"
+  if curl -fsSL "${base}/${asset_gui}" -o "$gtmp" 2>/dev/null; then
+    chmod +x "$gtmp"
+    mv -f "$gtmp" "$gdest"
+    echo "installed ${gdest} (GUI; needs FLTK runtime: libfltk1.3 / fltk)"
+  else
+    rm -f "$gtmp"
+  fi
+fi
+
 "$dest" --version 2>/dev/null || true
 
 case ":${PATH}:" in

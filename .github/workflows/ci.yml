@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libyaml-dev libcurl4-openssl-dev libssl-dev zlib1g-dev
+        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libyaml-dev libcurl4-openssl-dev libssl-dev zlib1g-dev libfltk1.3-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -20,26 +20,36 @@ jobs:
       - run: cmake --build build -j
       - name: tests
         run: CDSHNC_BIN=build/c-dshnc node --test tests/*.test.mjs
+      - name: collect
+        run: |
+          mkdir -p dist
+          cp build/c-dshnc build/c-dshnc-gui dist/
+          ls -l dist/
       - uses: actions/upload-artifact@v4
         with:
           name: c-dshnc-linux-x64
-          path: build/c-dshnc
+          path: dist/
 
   macos:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: brew install libuv libyaml curl pkg-config
+        run: brew install libuv libyaml curl pkg-config fltk
       - name: pkg-config paths
         run: |
           echo "PKG_CONFIG_PATH=$(brew --prefix curl)/lib/pkgconfig:$(brew --prefix libuv)/lib/pkgconfig:$(brew --prefix libyaml)/lib/pkgconfig" >> "$GITHUB_ENV"
-      - run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+      - run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$(brew --prefix fltk)"
       - run: cmake --build build -j
+      - name: collect
+        run: |
+          mkdir -p dist
+          cp build/c-dshnc build/c-dshnc-gui dist/
+          ls -l dist/
       - uses: actions/upload-artifact@v4
         with:
           name: c-dshnc-macos-arm64
-          path: build/c-dshnc
+          path: dist/
 
   windows:
     runs-on: windows-latest
@@ -70,6 +80,7 @@ jobs:
         run: |
           cmake -B build -S . -G Ninja -DCMAKE_BUILD_TYPE=Release \
             -DCDSHNC_STATIC=ON \
+            -DCDSHNC_BUILD_GUI=OFF \
             -DCDSHNC_YAML_STATIC_DIR="$PWD/yaml-prefix" \
             -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc"
           cmake --build build
@@ -99,7 +110,9 @@ jobs:
         run: |
           mkdir -p out
           cp dist/c-dshnc-linux-x64/c-dshnc out/c-dshnc-linux-x64
+          cp dist/c-dshnc-linux-x64/c-dshnc-gui out/c-dshnc-gui-linux-x64
           cp dist/c-dshnc-macos-arm64/c-dshnc out/c-dshnc-macos-arm64
+          cp dist/c-dshnc-macos-arm64/c-dshnc-gui out/c-dshnc-gui-macos-arm64
           cp dist/c-dshnc-windows-x64/c-dshnc.exe out/c-dshnc-windows-x64.exe
           ls -l out/
       - uses: softprops/action-gh-release@v2

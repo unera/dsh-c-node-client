@@ -111,6 +111,7 @@ static void usage(FILE *out) {
           "\n"
           "usage:\n"
           "  c-dshnc [options]\n"
+          "  c-dshnc gui [opts]      settings and approve dialog (c-dshnc-gui)\n"
           "\n"
           "options:\n"
           "  -c, --config <file>    config file (default: $DSHNC_HOME/config.yaml)\n"
@@ -127,7 +128,67 @@ static void usage(FILE *out) {
           CDSHNC_VERSION);
 }
 
+static int gui_dispatch(int argc, char **argv) {
+  /* c-dshnc gui [opts] -> c-dshnc-gui next to this binary (or on PATH) */
+  char exe[2048] = "";
+  size_t n = sizeof(exe);
+  int have = 0;
+#ifdef _WIN32
+  if (GetModuleFileNameA(NULL, exe, sizeof(exe)) > 0) { have = 1; }
+#else
+  if (uv_exepath(exe, &n) == 0) { have = 1; exe[n < sizeof(exe) ? n : sizeof(exe) - 1] = '\0'; }
+#endif
+  char path[2200] = "c-dshnc-gui";
+  if (have) {
+    char *slash = strrchr(exe, '/');
+#ifdef _WIN32
+    char *bslash = strrchr(exe, '\\');
+    if (bslash && (!slash || bslash > slash)) slash = bslash;
+#endif
+    if (slash) {
+      *slash = '\0';
+      snprintf(path, sizeof(path), "%s%sc-dshnc-gui%s", exe,
+#ifdef _WIN32
+               "\\",
+#else
+               "/",
+#endif
+#ifdef _WIN32
+               ".exe"
+#else
+               ""
+#endif
+      );
+    }
+  }
+  char **gargv = (char **)malloc(sizeof(char *) * (size_t)(argc + 1));
+  if (!gargv) return 1;
+  int k = 0;
+  gargv[k++] = path;
+  for (int i = 2; i < argc; i++) gargv[k++] = argv[i];
+  gargv[k] = NULL;
+#ifdef _WIN32
+  intptr_t rc = _spawnv(_P_WAIT, path, (const char *const *)gargv);
+  if (rc == -1) {
+    rc = _spawnvp(_P_WAIT, "c-dshnc-gui", (const char *const *)gargv);
+  }
+  if (rc == -1) fprintf(stderr, "c-dshnc: cannot run c-dshnc-gui: is it installed next to c-dshnc?\n");
+  free(gargv);
+  return rc == -1 ? 1 : (int)rc;
+#else
+  execv(path, gargv);
+  execvp("c-dshnc-gui", gargv);
+  fprintf(stderr, "c-dshnc: cannot run c-dshnc-gui: %s\n", strerror(errno));
+  free(gargv);
+  return 1;
+#endif
+}
+
 int main(int argc, char **argv) {
+  /* `c-dshnc gui [opts]` — the optional FLTK settings/approve panel */
+  if (argc >= 2 && strcmp(argv[1], "gui") == 0) {
+    return gui_dispatch(argc, argv);
+  }
   /* `c-dshnc connect <link|url> [--name <name>]` — pairing/enrollment, then exit */
   if (argc >= 2 && strcmp(argv[1], "connect") == 0) {
     const char *target = NULL;
