@@ -11,6 +11,7 @@
 #include <winsock2.h>
 #include <io.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
