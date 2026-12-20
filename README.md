@@ -31,7 +31,9 @@ a `state` frame), never recomputed by the client.
   `#INTERNAL.APPROVE` runs the local approver tool from `ask.local`; sandbox
   `ro`/`rw` runs under `bwrap` (the same profile as the JS client: host
   read-only, no network, `rw` binds the allowed roots and `/tmp`), `full` runs
-  as is, and the result report says which mode was enforced;
+  as is, and the result report says which mode was enforced; the mode the server
+  asked for is kept only when `approved` is present — the approval id the
+  server sets as a string, like `Boolean(command.approved)` in the JS client;
 - `session`: `chdir`, `mkdir`, `cwd`, `id`, `version`, `ping` (rules `flushAround`
   for chdir and `timing` for ping in announce's `applyRules`); session directories
   are kept in `<home>/c-dshnc.sessions`;

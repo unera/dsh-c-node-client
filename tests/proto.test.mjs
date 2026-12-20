@@ -1572,6 +1572,37 @@ test('the node cap narrows the sandbox mode even when the server asks for full',
   assert.strictEqual(report.sandbox.enforcement, 'bwrap')
 })
 
+test('an approved command is not narrowed to base: the approval is a string id', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-approved-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]`, max: 'full', base: 'rw', approver: 'local' })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const run = async (seq, extra) => {
+    const p = fake.waitResult(seq)
+    fake.queue.push({
+      seq, api: 1, method: 'exec', args: { command: 'echo ok' },
+      timeout: 10, sandbox: { mode: 'full' }, ...extra,
+    })
+    fake.maxCommandno = seq
+    fake.pushState()
+    return p
+  }
+
+  // the server puts the approval id here as a string (spec: approved: string)
+  const yes = await run(911, { approved: 'dsh-6f0a06e2-6b5e-4b8c-9f3e-2b0e1c2d3e4f' })
+  assert.strictEqual(JSON.parse(yes.results.at(-1).text).sandbox.mode, 'full')
+  // no approval, or an empty one, leaves the command at the base mode
+  const no = await run(912, {})
+  assert.strictEqual(JSON.parse(no.results.at(-1).text).sandbox.mode, 'rw')
+  const empty = await run(913, { approved: '' })
+  assert.strictEqual(JSON.parse(empty.results.at(-1).text).sandbox.mode, 'rw')
+})
+
 test('job output larger than the 256-byte init buffer comes whole', async (t) => {
   const fake = await new FakeNode().start(t)
   const home = makeHome(t, fake)

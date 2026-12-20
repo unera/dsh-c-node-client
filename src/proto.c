@@ -1320,6 +1320,20 @@ static int mode_valid(const char *m) {
   return m && (strcmp(m, "ro") == 0 || strcmp(m, "rw") == 0 || strcmp(m, "full") == 0);
 }
 
+/* A command is approved when the server put its approval id into `approved`.
+   The spec types it as a string (`dsh-<uuid>`), the JS client tests it by
+   truthiness (`Boolean(command.approved)`): an empty string, false, null and
+   absence all mean "not approved". */
+static int approved_present(const jval_t *v) {
+  if (!v) return 0;
+  switch (v->type) {
+    case J_BOOL: return v->boolean != 0;
+    case J_STR:  return v->str && v->str[0] != '\0';
+    case J_NUM:  return v->num != 0;
+    default:     return 0;
+  }
+}
+
 static const char *effective_sandbox_mode(proto_t *p, const jval_t *cmd) {
   config_t *cfg = &p->app->cfg;
   const jval_t *sb = json_obj_get(cmd, "sandbox");
@@ -1327,7 +1341,7 @@ static const char *effective_sandbox_mode(proto_t *p, const jval_t *cmd) {
   if (!mode_valid(requested)) requested = mode_valid(cfg->max) ? cfg->max : "rw";
   const char *cap = mode_valid(cfg->max) ? cfg->max : "rw";
   const char *want = mode_narrower(requested, cap);
-  int approved = json_bool(json_obj_get(cmd, "approved"), 0);
+  int approved = approved_present(json_obj_get(cmd, "approved"));
   if (approved || strcmp(cfg->approver, "none") == 0) return want;
   const char *base = mode_valid(cfg->base) ? cfg->base : "rw";
   return mode_narrower(want, base);
@@ -3824,7 +3838,10 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     s->stdin_len = strlen(stdin_data);
     s->stdin_data = arena_strdup(&s->arena, stdin_data);
   }
-  log_info("command seq=%ld: exec (timeout=%ds, sandbox=%s)", s->seq, timeout_s > 0 ? timeout_s : 60, mode);
+  log_info("command seq=%ld: exec (timeout=%ds, sandbox=%s, requested=%s, approved=%d)", s->seq,
+           timeout_s > 0 ? timeout_s : 60, mode,
+           json_str(json_obj_get(json_obj_get(cmd, "sandbox"), "mode"), "-"),
+           approved_present(json_obj_get(cmd, "approved")));
   slot_start_exec(s, command, cwd, timeout_s, mode);
 }
 
