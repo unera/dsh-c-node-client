@@ -10,6 +10,7 @@
 // and exits 0 for allow, 1 for deny.
 
 #include <FL/Fl.H>
+#include <FL/fl_draw.H>
 #include <FL/Fl_Window.H>
 #include <FL/Fl_Tabs.H>
 #include <FL/Fl_Group.H>
@@ -1058,6 +1059,25 @@ static void approve_allow_cb(Fl_Widget *, void *ud) {
 static void approve_deny_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *)ud, 0); }
 static void approve_close_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *)ud, 0); }
 
+static void cb_remember_session(Fl_Widget *w, void *) {
+  Fl_Check_Button *chk = (Fl_Check_Button *)w;
+  if (!chk->value()) return;
+  string msg = "Вы уверены, что на все последующие запросы повышения уровня доступа\n"
+               "будет автоматически проставлен утвердительный ответ?\n\n"
+               "Отменить выбор можно будет, запустив c-dshnc-gui во вкладке «Подтверждения»,\n"
+               "либо удалив файл " + approvals_file_path() + ".";
+  // fl_choice lays out its buttons right-to-left: b0 is the rightmost one.
+  int r = fl_choice(msg.c_str(), "Нет", "Да", NULL);
+  if (r != 1) chk->value(0);
+}
+
+static void cb_session_suffix(Fl_Widget *, void *ud) {
+  Fl_Check_Button *chk = (Fl_Check_Button *)ud;
+  if (!chk) return;
+  chk->value(chk->value() ? 0 : 1);
+  if (chk->value()) cb_remember_session(chk, NULL);
+}
+
 static int run_approve_dialog(const string &payload, int ttl_override) {
   string prompt, details, title = "Запрос разрешения", mode, id, session, for_name, about;
   string hidden_session, hidden_turn, hidden_title;
@@ -1164,10 +1184,17 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   dview.buffer(dbuf);
   dview.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  Fl_Check_Button chk_session(20, 372, 420, 24, "Запомнить решение для сессии");
-  Fl_Check_Button chk_turn(20, 398, 420, 24, "Запомнить для текущего хода");
+  Fl_Check_Button chk_session(20, 372, 170, 24, "Запомнить решение");
+  fl_font(FL_HELVETICA, FL_NORMAL_SIZE);
+  int prefix_w = (int)fl_width("Запомнить решение");
+  Fl_Box sess_suffix(20 + 22 + prefix_w, 372, 240, 24, "для сессии");
+  sess_suffix.labelfont(FL_BOLD);
+  sess_suffix.align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+  sess_suffix.callback(cb_session_suffix, &chk_session);
+  Fl_Check_Button chk_turn(20, 398, 460, 24, "Запомнить решение для текущего хода");
   ctx.chk_session = &chk_session;
   ctx.chk_turn = &chk_turn;
+  chk_session.callback(cb_remember_session, NULL);
   if (session_key.empty()) chk_session.deactivate();
   if (turn_key.empty()) chk_turn.deactivate();
 
