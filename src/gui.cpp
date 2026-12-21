@@ -54,6 +54,7 @@ extern "C" {
 #else
 #include <unistd.h>
 #include <signal.h>
+#include <sys/wait.h>
 #define mkdir_one(p) mkdir((p), 0700)
 #define PATH_SEP '/'
 #endif
@@ -399,6 +400,7 @@ struct Ui {
   Fl_Input *arena_bytes = NULL, *max_conc = NULL, *ping = NULL, *ping_factor = NULL;
   Fl_Input *sig_int = NULL, *sig_term = NULL;
   Fl_Check_Button *builtin = NULL;
+  Fl_Button *ext_test_btn = NULL;
   Fl_Input *ext_cmd = NULL, *ttl = NULL;
   Fl_Check_Button *autostart = NULL;
   Fl_Output *autostart_info = NULL;
@@ -764,8 +766,8 @@ static void fill_settings() {
   bool builtin = g_cfg.approval_command[0] && strcmp(g_cfg.approval_command, "builtin") == 0;
   g_ui.builtin->value(builtin ? 1 : 0);
   g_ui.ext_cmd->value(builtin ? "" : g_cfg.approval_command);
-  if (builtin) g_ui.ext_cmd->deactivate();
-  else g_ui.ext_cmd->activate();
+  if (builtin) { g_ui.ext_cmd->deactivate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->deactivate(); }
+  else { g_ui.ext_cmd->activate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->activate(); }
   g_ui.ttl->value(sfmt("%d", g_cfg.approval_ttl_seconds).c_str());
   update_autostart_label();
 }
@@ -890,8 +892,8 @@ static void cb_browse_arena(Fl_Widget *, void *) {
 
 static void cb_builtin_toggle(Fl_Widget *, void *) {
   bool on = g_ui.builtin->value() != 0;
-  if (on) g_ui.ext_cmd->deactivate();
-  else g_ui.ext_cmd->activate();
+  if (on) { g_ui.ext_cmd->deactivate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->deactivate(); }
+  else { g_ui.ext_cmd->activate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->activate(); }
 }
 
 static void cb_token(Fl_Widget *, void *) {
@@ -977,14 +979,96 @@ static void cb_autostart(Fl_Widget *, void *) {
   set_msg(want ? "автозапуск включён" : "автозапуск выключен");
 }
 
+/* Split like the daemon's split_args (quotes respected, no shell). */
+static int split_cmd_args(const string &tmpl, vector<string> &out) {
+  string cur;
+  bool have = false;
+  char quote = 0;
+  for (char ch : tmpl) {
+    if (quote) {
+      if (ch == quote) quote = 0;
+      else { cur.push_back(ch); have = true; }
+    } else if (ch == '"' || ch == '\'') {
+      quote = ch; have = true;
+    } else if (ch == ' ' || ch == '\t' || ch == '\n') {
+      if (have) { out.push_back(cur); cur.clear(); have = false; }
+    } else { cur.push_back(ch); have = true; }
+  }
+  if (have) out.push_back(cur);
+  return (int)out.size();
+}
+
+static const char *kSampleApprovePayload =
+  "{\"text\":\"Узел просит разрешить команду:\\n  rm -rf /tmp/x\\n\\nМодель хочет изменить файлы вне разрешённых каталогов.\","
+  "\"mode\":\"full\",\"id\":\"42\",\"session\":\"session-123\","
+  "\"question\":{\"rootCallId\":\"r1\",\"callId\":\"c1\"},"
+  "\"for\":{\"node\":5,\"name\":\"nbw\"},\"about\":\"other\"}";
+
+#ifndef _WIN32
+static pid_t g_ext_pid = 0;
+
+static void ext_timer(void *) {
+  if (g_ext_pid <= 0) return;
+  int st = 0;
+  pid_t r = waitpid(g_ext_pid, &st, WNOHANG);
+  if (r == 0) { Fl::repeat_timeout(0.2, ext_timer, NULL); return; }
+  g_ext_pid = 0;
+  if (r < 0) set_msg("внешняя команда: ошибка ожидания");
+  else if (WIFEXITED(st)) set_msg(sfmt("внешняя команда: код выхода %d", WEXITSTATUS(st)));
+  else if (WIFSIGNALED(st)) set_msg(sfmt("внешняя команда: сигнал %d", WTERMSIG(st)));
+}
+#endif
+
+static void cb_test_external(Fl_Widget *, void *) {
+  string tmpl = g_ui.ext_cmd->value() ? g_ui.ext_cmd->value() : "";
+  if (tmpl.empty()) { set_msg("внешняя команда не задана"); return; }
+  vector<string> args;
+  if (split_cmd_args(tmpl, args) == 0) { set_msg("внешняя команда пустая"); return; }
+  bool has_ph = tmpl.find("%s") != string::npos;
+  string prompt = "Узел просит разрешить команду:\n  rm -rf /tmp/x\n\nМодель хочет изменить файлы вне разрешённых каталогов.\n";
+  if (has_ph) {
+    for (string &a : args) {
+      size_t pos;
+      while ((pos = a.find("%s")) != string::npos) a.replace(pos, 2, prompt);
+    }
+  }
+  string input = has_ph ? string(kSampleApprovePayload) : prompt;
+#ifdef _WIN32
+  set_msg("проверка внешней команды пока не поддержана на Windows");
+#else
+  int fds[2];
+  if (pipe(fds) != 0) { set_msg("не удалось создать pipe"); return; }
+  vector<char *> cargv;
+  cargv.reserve(args.size() + 1);
+  for (string &a : args) cargv.push_back(const_cast<char *>(a.c_str()));
+  cargv.push_back(NULL);
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(fds[0]); close(fds[1]);
+    set_msg("не удалось запустить внешнюю команду");
+    return;
+  }
+  if (pid == 0) {
+    dup2(fds[0], 0);
+    close(fds[0]); close(fds[1]);
+    execvp(cargv[0], cargv.data());
+    _exit(127);
+  }
+  close(fds[0]);
+  signal(SIGPIPE, SIG_IGN);
+  ssize_t wr = write(fds[1], input.data(), input.size());
+  (void)wr;
+  close(fds[1]);
+  g_ext_pid = pid;
+  set_msg("внешняя команда запущена…");
+  Fl::add_timeout(0.2, ext_timer, NULL);
+#endif
+}
+
 static void cb_demo_approve(Fl_Widget *, void *) {
-  const char *sample = "{\"text\":\"Узел просит разрешить команду:\\n  rm -rf /tmp/x\\n\\nМодель хочет изменить файлы вне разрешённых каталогов.\","
-                       "\"mode\":\"full\",\"id\":\"42\",\"session\":\"session-123\","
-                       "\"question\":{\"rootCallId\":\"r1\",\"callId\":\"c1\"},"
-                       "\"for\":{\"node\":5,\"name\":\"nbw\"},\"about\":\"other\"}";
   int ttl = atoi(g_ui.ttl->value());
   if (ttl <= 0) ttl = 30;
-  int d = run_approve_dialog(sample, ttl);
+  int d = run_approve_dialog(kSampleApprovePayload, ttl);
   set_msg(d == 0 ? "пример: разрешено" : "пример: отклонено/таймаут");
 }
 
@@ -998,84 +1082,79 @@ static void cb_new_token_dummy(Fl_Widget *, void *) {}
 static Fl_Button *g_token_btn = NULL;
 
 static void build_ui() {
-  int W = 830, H = 590;
+  int W = 860, H = 590;
   Fl_Window *win = new Fl_Window(W, H, "c-dshnc — настройки");
   g_ui.win = win;
-  g_ui.win->callback((Fl_Callback *)0);
 
-  g_status = new Fl_Output(10, 8, W - 20, 26);
+  g_status = new Fl_Output(10, 8, W - 110, 26);
   g_status->value("демон: проверяю…");
+  Fl_Button *top_refresh = new Fl_Button(W - 95, 8, 85, 26, "Обновить");
+  top_refresh->callback(cb_refresh);
 
   Fl_Tabs *tabs = new Fl_Tabs(10, 40, W - 20, 476);
 
   /* ── settings ── */
   Fl_Group *ts = new Fl_Group(10, 64, W - 20, 452, "Настройки");
-  int lx = 110, vx = 120, cw = 230;
+  auto label = [](int x, int y, int w, const char *t) {
+    Fl_Box *b = new Fl_Box(x, y, w, 26, t);
+    b->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    return b;
+  };
   int y = 74;
-  new Fl_Box(lx - 100, y, 100, 26, "имя");
-  g_ui.name = new Fl_Input(vx, y, cw, 26);
-  new Fl_Box(vx + cw + 10, y, 90, 26, "workdir");
-  g_ui.workdir = new Fl_Input(vx + cw + 60, y, 230, 26);
-  g_ui.workdir->resize(vx + cw + 60, y, 230, 26);
-  Fl_Button *bw = new Fl_Button(vx + cw + 295, y, 30, 26, "…");
+  label(20, y, 115, "имя");
+  g_ui.name = new Fl_Input(140, y, 220, 26);
+  label(375, y, 60, "workdir");
+  g_ui.workdir = new Fl_Input(440, y, 245, 26);
+  Fl_Button *bw = new Fl_Button(690, y, 30, 26, "…");
   bw->callback(cb_browse_workdir);
   y += 32;
-  lx = 10;
-  Fl_Box *lb = new Fl_Box(lx, y, 100, 26, "сервер");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.server = new Fl_Output(vx, y, cw, 26);
-  Fl_Button *tb = new Fl_Button(vx + cw + 10, y, 140, 26, "Заменить токен…");
+  label(20, y, 115, "сервер");
+  g_ui.server = new Fl_Output(140, y, 220, 26);
+  Fl_Button *tb = new Fl_Button(370, y, 150, 26, "Заменить токен…");
   tb->callback(cb_token);
   y += 32;
-  lb = new Fl_Box(lx, y, 100, 26, "id");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.id = new Fl_Output(vx, y, cw, 26);
-  Fl_Button *ib = new Fl_Button(vx + cw + 10, y, 140, 26, "Сменить ID…");
+  label(20, y, 115, "id");
+  g_ui.id = new Fl_Output(140, y, 220, 26);
+  Fl_Button *ib = new Fl_Button(370, y, 150, 26, "Сменить ID…");
   ib->callback(cb_change_id);
   y += 32;
-  lb = new Fl_Box(lx, y, 100, 26, "max / base");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.maxc = new Fl_Choice(vx, y, 110, 26);
+  label(20, y, 115, "max / base");
+  g_ui.maxc = new Fl_Choice(140, y, 100, 26);
   for (const char *m : { "ro", "rw", "full" }) g_ui.maxc->add(m);
-  g_ui.basec = new Fl_Choice(vx + 120, y, 110, 26);
+  g_ui.basec = new Fl_Choice(250, y, 100, 26);
   for (const char *m : { "ro", "rw", "full" }) g_ui.basec->add(m);
   y += 32;
-  lb = new Fl_Box(lx, y, 100, 26, "approver");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.approver = new Fl_Choice(vx, y, 150, 26);
+  label(20, y, 115, "approver");
+  g_ui.approver = new Fl_Choice(140, y, 150, 26);
   for (const char *m : { "none", "local", "server", "dsh-node" }) g_ui.approver->add(m);
-  new Fl_Box(vx + 170, y, 90, 26, "node id");
-  g_ui.approver_node = new Fl_Input(vx + 230, y, 80, 26);
+  label(305, y, 65, "node id");
+  g_ui.approver_node = new Fl_Input(370, y, 70, 26);
   y += 36;
-  lb = new Fl_Box(lx, y, 100, 22, "roots (drag&drop)");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.roots = new RootsBrowser(vx, y, 430, 92);
-  Fl_Button *ra = new Fl_Button(vx + 440, y, 120, 28, "Добавить…");
+  label(20, y, 130, "roots (drag&drop)");
+  g_ui.roots = new RootsBrowser(155, y, 410, 92);
+  Fl_Button *ra = new Fl_Button(575, y, 115, 28, "Добавить…");
   ra->callback(cb_add_root);
-  Fl_Button *rr = new Fl_Button(vx + 440, y + 34, 120, 28, "Удалить");
+  Fl_Button *rr = new Fl_Button(575, y + 34, 115, 28, "Удалить");
   rr->callback(cb_remove_root);
   y += 104;
-  lb = new Fl_Box(lx, y, 100, 26, "arenaBytes");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.arena_bytes = new Fl_Input(vx, y, 110, 26);
-  new Fl_Box(vx + 120, y, 90, 26, "arenaFile");
-  g_ui.arena_file = new Fl_Input(vx + 190, y, 260, 26);
-  Fl_Button *af = new Fl_Button(vx + 460, y, 30, 26, "…");
+  label(20, y, 115, "arenaBytes");
+  g_ui.arena_bytes = new Fl_Input(140, y, 100, 26);
+  label(250, y, 70, "arenaFile");
+  g_ui.arena_file = new Fl_Input(325, y, 245, 26);
+  Fl_Button *af = new Fl_Button(575, y, 30, 26, "…");
   af->callback(cb_browse_arena);
   y += 32;
-  lb = new Fl_Box(lx, y, 100, 26, "maxConcurrent");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.max_conc = new Fl_Input(vx, y, 70, 26);
-  new Fl_Box(vx + 90, y, 90, 26, "pingInterval");
-  g_ui.ping = new Fl_Input(vx + 190, y, 70, 26);
-  new Fl_Box(vx + 280, y, 130, 26, "maxPingFactor");
-  g_ui.ping_factor = new Fl_Input(vx + 400, y, 60, 26);
+  label(20, y, 140, "maxConcurrent");
+  g_ui.max_conc = new Fl_Input(165, y, 55, 26);
+  label(235, y, 95, "pingInterval");
+  g_ui.ping = new Fl_Input(335, y, 55, 26);
+  label(405, y, 115, "maxPingFactor");
+  g_ui.ping_factor = new Fl_Input(525, y, 55, 26);
   y += 32;
-  lb = new Fl_Box(lx, y, 100, 26, "SIGINT/SIGTERM");
-  lb->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.sig_int = new Fl_Input(vx, y, 80, 26);
-  g_ui.sig_term = new Fl_Input(vx + 90, y, 80, 26);
-  new Fl_Box(vx + 180, y, 200, 26, "секунды на drain");
+  label(20, y, 150, "SIGINT/SIGTERM");
+  g_ui.sig_int = new Fl_Input(175, y, 60, 26);
+  g_ui.sig_term = new Fl_Input(240, y, 60, 26);
+  label(315, y, 150, "секунды на drain");
   ts->end();
 
   /* ── autostart ── */
@@ -1093,32 +1172,33 @@ static void build_ui() {
 
   /* ── approve ── */
   Fl_Group *tp = new Fl_Group(10, 64, W - 20, 452, "Approve");
-  g_ui.builtin = new Fl_Check_Button(30, 92, 320, 28, "Спрашивать локально встроенным диалогом");
+  g_ui.builtin = new Fl_Check_Button(30, 92, 370, 28, "Спрашивать локально встроенным диалогом");
   g_ui.builtin->callback(cb_builtin_toggle);
-  (new Fl_Box(30, 132, 170, 26, "внешняя команда"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.ext_cmd = new Fl_Input(210, 132, 560, 26);
-  (new Fl_Box(30, 168, 170, 26, "TTL вопроса, сек"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.ttl = new Fl_Input(210, 168, 100, 26);
-  Fl_Button *demo = new Fl_Button(30, 214, 190, 32, "Показать пример диалога");
+  Fl_Button *demo = new Fl_Button(410, 92, 150, 28, "Проверить диалог");
   demo->callback(cb_demo_approve);
-  (new Fl_Box(30, 260, W - 80, 80,
+  (new Fl_Box(30, 136, 170, 26, "внешняя команда"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+  g_ui.ext_cmd = new Fl_Input(210, 136, 470, 26);
+  g_ui.ext_test_btn = new Fl_Button(690, 136, 110, 26, "Проверить");
+  g_ui.ext_test_btn->callback(cb_test_external);
+  (new Fl_Box(30, 172, 170, 26, "TTL вопроса, сек"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+  g_ui.ttl = new Fl_Input(210, 172, 100, 26);
+  (new Fl_Box(30, 222, W - 80, 100,
              "Если включён встроенный диалог, демон запускает c-dshnc gui --approve\n"
              "на каждый запрос локального апрува (ask.local.tool.command: builtin).\n"
-             "Возврат: 0 — разрешено, 1 — отказ/таймаут."))
+             "Возврат: 0 — разрешено, 1 — отказ/таймаут.\n"
+             "Кнопка «Проверить» рядом с внешней командой запускает её с примером запроса."))
       ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
   tp->end();
 
   tabs->end();
 
-  g_ui.msg = new Fl_Output(10, 526, 430, 26);
-  Fl_Button *save = new Fl_Button(450, 526, 100, 26, "Сохранить");
+  g_ui.msg = new Fl_Output(10, 526, 330, 26);
+  Fl_Button *save = new Fl_Button(350, 526, 100, 26, "Сохранить");
   save->callback(cb_save);
-  Fl_Button *sr = new Fl_Button(555, 526, 175, 26, "Сохранить и перезапустить");
+  Fl_Button *sr = new Fl_Button(455, 526, 215, 26, "Сохранить и перезапустить");
   sr->callback(cb_save_restart);
-  Fl_Button *rl = new Fl_Button(735, 526, 85, 26, "Перечитать");
+  Fl_Button *rl = new Fl_Button(675, 526, 110, 26, "Перечитать");
   rl->callback(cb_reload);
-  Fl_Button *rf = new Fl_Button(735, 560, 85, 26, "Обновить");
-  rf->callback(cb_refresh);
 
   win->end();
   win->show();
