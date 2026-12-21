@@ -15,6 +15,7 @@
 
 #include "mem.h"
 #include "backing.h"
+#include "log.h"
 
 #define MAX_METHODS 64
 
@@ -101,6 +102,14 @@ static void write_status(app_t *app, jbuf_t *out) {
   jb_printf(out, ",\"signals\":{\"int\":%g,\"term\":%g}", app->cfg.sigint_timeout, app->cfg.sigterm_timeout);
   jb_printf(out, ",\"pingInterval\":%d", app->cfg.ping_interval);
   jb_printf(out, ",\"maxPingIntervalFactor\":%d", app->cfg.max_ping_interval_factor);
+  jb_puts(out, ",\"logFile\":");
+  if (log_file_path()[0]) jb_json_str(out, log_file_path());
+  else jb_puts(out, "null");
+  jb_puts(out, ",\"logLevel\":");
+  jb_json_str(out, log_level_name(log_get_level()));
+  jb_printf(out, ",\"logMaxBytes\":%lld", log_file_max_bytes());
+  jb_printf(out, ",\"logKeep\":%d", log_file_keep());
+  jb_printf(out, ",\"logBytes\":%lld", log_file_bytes());
   jb_puts(out, "}");
 }
 
@@ -238,11 +247,33 @@ static int m_restart(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *o
   return 0;
 }
 
+static int m_log_rotate(app_t *app, const jval_t *params, arena_t *arena, jbuf_t *out, char *err, size_t errsz, http_conn_t *conn, const rpc_reply_id_t *reply_id) {
+  (void)reply_id;
+  (void)conn;
+  (void)app;
+  (void)params;
+  (void)arena;
+  if (!log_file_path()[0]) {
+    snprintf(err, errsz, "log file is not configured");
+    return -1;
+  }
+  char rerr[256] = "";
+  if (log_file_rotate(rerr, sizeof(rerr)) != 0) {
+    snprintf(err, errsz, "%s", rerr[0] ? rerr : "cannot rotate log file");
+    return -1;
+  }
+  jb_puts(out, "{\"ok\":true,\"file\":");
+  jb_json_str(out, log_file_path());
+  jb_printf(out, ",\"bytes\":%lld}", log_file_bytes());
+  return 0;
+}
+
 void rpc_register_builtins(void) {
   rpc_register("status.get", "process and protocol state", m_status_get);
   rpc_register("ping", "liveness check of the control API", m_ping);
   rpc_register("rpc.list", "list the registered methods", m_rpc_list);
   rpc_register("restart", "stop taking new commands, finish the running ones, re-exec the client", m_restart);
+  rpc_register("log.rotate", "rotate the daemon log file now (path -> path.1, ...)", m_log_rotate);
 }
 
 void rpc_register_test_methods(void) {

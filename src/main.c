@@ -28,6 +28,26 @@ static app_t *g_app;
 static char **g_argv;
 static int g_draining = 0;
 
+static void control_file_path(const config_t *cfg, char *out, size_t sz) {
+#ifdef _WIN32
+  snprintf(out, sz, "%s\\c-dshnc.control", cfg->home);
+#else
+  snprintf(out, sz, "%s/c-dshnc.control", cfg->home);
+#endif
+}
+
+/* The GUI finds the daemon through this file, especially when the listener is
+   tcp:127.0.0.1:0 (Windows default: the actual port is chosen by the OS). */
+static void write_control_file(const app_t *app) {
+  char path[1200];
+  control_file_path(&app->cfg, path, sizeof(path));
+  port_mkdirs(app->cfg.home);
+  FILE *fp = fopen(path, "wb");
+  if (!fp) return;
+  fprintf(fp, "%s\n", app->listen_address);
+  fclose(fp);
+}
+
 static void after_drain_exit(void *ud) {
   (void)ud;
   uv_stop(g_loop);
@@ -117,6 +137,10 @@ static void usage(FILE *out) {
           "  -c, --config <file>    config file (default: $DSHNC_HOME/config.yaml)\n"
           "  -l, --listen <spec>    control API address: unix:/path or tcp:127.0.0.1:PORT\n"
           "  -t, --token <token>    bearer token for the control API (or CDSHNC_CTL_TOKEN)\n"
+          "      --log-file <path>  also write the log to this file (default on Windows: <home>/c-dshnc.log)\n"
+          "      --log-level <l>    debug|info|warn|error (overrides logLevel / CDSHNC_LOG)\n"
+          "      --log-max-bytes <n> rotate the log file above this size (0 — never)\n"
+          "      --log-keep <n>     rotated files to keep (default 3)\n"
           "      --test-api         also enable the test.* methods (or CDSHNC_TEST_API=1)\n"
           "      --version          print the version\n"
           "  -h, --help             this text\n"
@@ -220,6 +244,10 @@ int main(int argc, char **argv) {
   char listen_spec[512] = "";
   char config_file[1024] = "";
   char token[512] = "";
+  char log_file_arg[1024] = "";
+  char log_level_arg[32] = "";
+  int log_max_arg = -1;
+  int log_keep_arg = -1;
   int test_api = 0;
 
   const char *env_test = getenv("CDSHNC_TEST_API");
@@ -229,11 +257,19 @@ int main(int argc, char **argv) {
     OPT_TEST_API = 1,
     OPT_VERSION,
     OPT_HELP,
+    OPT_LOG_FILE,
+    OPT_LOG_LEVEL,
+    OPT_LOG_MAX,
+    OPT_LOG_KEEP,
   };
   struct optparse_long longopts[] = {
     { "config", 'c', OPTPARSE_REQUIRED },
     { "listen", 'l', OPTPARSE_REQUIRED },
     { "token", 't', OPTPARSE_REQUIRED },
+    { "log-file", OPT_LOG_FILE, OPTPARSE_REQUIRED },
+    { "log-level", OPT_LOG_LEVEL, OPTPARSE_REQUIRED },
+    { "log-max-bytes", OPT_LOG_MAX, OPTPARSE_REQUIRED },
+    { "log-keep", OPT_LOG_KEEP, OPTPARSE_REQUIRED },
     { "test-api", OPT_TEST_API, OPTPARSE_NONE },
     { "version", OPT_VERSION, OPTPARSE_NONE },
     { "help", OPT_HELP, OPTPARSE_NONE },
@@ -252,6 +288,18 @@ int main(int argc, char **argv) {
         break;
       case 't':
         snprintf(token, sizeof(token), "%s", options.optarg);
+        break;
+      case OPT_LOG_FILE:
+        snprintf(log_file_arg, sizeof(log_file_arg), "%s", options.optarg);
+        break;
+      case OPT_LOG_LEVEL:
+        snprintf(log_level_arg, sizeof(log_level_arg), "%s", options.optarg);
+        break;
+      case OPT_LOG_MAX:
+        log_max_arg = atoi(options.optarg);
+        break;
+      case OPT_LOG_KEEP:
+        log_keep_arg = atoi(options.optarg);
         break;
       case OPT_TEST_API:
         test_api = 1;
@@ -289,6 +337,31 @@ int main(int argc, char **argv) {
   }
   if (listen_spec[0]) snprintf(app.cfg.control, sizeof(app.cfg.control), "%s", listen_spec);
   if (token[0]) snprintf(app.cfg.control_token, sizeof(app.cfg.control_token), "%s", token);
+  if (log_file_arg[0]) snprintf(app.cfg.log_file, sizeof(app.cfg.log_file), "%s", log_file_arg);
+  if (log_max_arg >= 0) app.cfg.log_max_bytes = log_max_arg;
+  if (log_keep_arg >= 0) app.cfg.log_keep = log_keep_arg;
+  {
+    log_level_t lvl = LOG_INFO;
+    const char *envlog = getenv("CDSHNC_LOG");
+    log_level_t env_lvl;
+    int have_env = envlog && log_level_parse(envlog, &env_lvl) == 0;
+    if (have_env) lvl = env_lvl;
+    else if (app.cfg.log_level[0] && log_level_parse(app.cfg.log_level, &lvl) != 0) lvl = LOG_INFO;
+    if (log_level_arg[0]) {
+      log_level_t cli_lvl;
+      if (log_level_parse(log_level_arg, &cli_lvl) == 0) lvl = cli_lvl;
+      else fprintf(stderr, "c-dshnc: unknown log level: %s\n", log_level_arg);
+    }
+    log_init(LOG_INFO);
+    log_set_level(lvl);
+  }
+  if (app.cfg.log_file[0]) {
+    char lerr[256] = "";
+    if (log_file_open(app.cfg.log_file, app.cfg.log_max_bytes, app.cfg.log_keep, lerr, sizeof(lerr)) != 0) {
+      log_warn("%s", lerr);
+    }
+  }
+  log_info("c-dshnc %s starting (pid %d)", CDSHNC_VERSION, port_getpid());
   app.test_api = test_api;
   app.client_epoch = 0;
   app.max_commandno = 0;
@@ -333,6 +406,7 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  write_control_file(&app);
   g_loop = &loop;
   g_proto = proto;
   g_app = &app;

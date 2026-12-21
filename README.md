@@ -62,9 +62,9 @@ a `state` frame), never recomputed by the client.
   unix sockets are not available) with a fixed pool of connection slots
   (`controlSlots`, default 5, the rest of the pool waits) serving
 
-- `GET /api/status` — the process and protocol state;
+- `GET /api/status` — the process and protocol state (including log fields);
 - `POST /rpc` — `{"id":1,"method":"status.get","params":{}}`, the same table the
-  local GUI uses: `status.get`, `ping`, `rpc.list`, `restart`, `event.send`
+  local GUI uses: `status.get`, `ping`, `rpc.list`, `restart`, `log.rotate`, `event.send`
   (`POST /v1/events` with the params object as the event), `naming.get`
   (`GET /v1/naming`), `naming.set` (`PUT /v1/naming` with params `{name?, aliases?}`).
 
@@ -95,7 +95,16 @@ client; `DSHNC_HOME` moves the directory. Keys the C client reads so far:
   memory;
 - `control` — where the local control API listens: `unix:/path` or
   `tcp:127.0.0.1:PORT`; the default is `unix:$XDG_RUNTIME_DIR/c-dshnc.sock`
-  (on Windows `tcp:127.0.0.1:0`);
+  (on Windows `tcp:127.0.0.1:0`; the actual listener address is written to
+  `<home>/c-dshnc.control` so the GUI and the tests can find it);
+- `logFile` — also write the log to a file (append); on Windows the default is
+  `<home>\c-dshnc.log`, elsewhere empty means stderr/journal only;
+- `logLevel` — `debug|info|warn|error` (CLI `--log-level` and `CDSHNC_LOG`
+  override it); `logMaxBytes` — rotate the file above this size (default
+  1 MiB, 0 — never); `logKeep` — rotated files to keep, `file.1 .. file.N`
+  (default 3). The control API has `log.rotate` for rotating on demand;
+  `--log-file`, `--log-level`, `--log-max-bytes`, `--log-keep` override the
+  config for one run;
 - `signals` — how long a drain may take:
   `signals: { int: { timeout: 5.0 }, term: { timeout: 0.2 } }`; a `timeout` of
   0 or less waits without a limit;
@@ -144,6 +153,9 @@ curl -fsSL https://raw.githubusercontent.com/unera/dsh-c-node-client/master/inst
 ```
 
 Downloads the latest release binary for the current platform into `~/.local/bin`.
+On Windows the release also has `c-dshnc-setup-x64.exe` (NSIS installer, per-user,
+installs `c-dshnc.exe` and `c-dshnc-gui.exe` into `%LOCALAPPDATA%\Programs\dshnc`
+and adds the directory to the user PATH).
 
 ## Build
 
@@ -157,9 +169,10 @@ libyaml-dev libcurl4-openssl-dev`. macOS: `brew install libuv libyaml curl
 pkg-config`. Windows: `vcpkg install --triplet x64-windows-static` and configure
 with the vcpkg toolchain (see `.github/workflows/ci.yml`).
 
-CI builds Linux, macOS and Windows binaries and uploads them as workflow
-artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64); a
-tag `v*` publishes them as GitHub release assets
+CI builds Linux, macOS and Windows binaries (including the FLTK GUI on Windows
+from MSYS2, with the needed DLLs bundled next to it) and uploads them as workflow
+artifacts (c-dshnc-linux-x64, c-dshnc-macos-arm64, c-dshnc-windows-x64, plus
+`c-dshnc-setup-x64.exe` built with NSIS); a tag `v*` publishes them as GitHub release assets
 (https://github.com/unera/dsh-c-node-client/releases). The Windows build is a
 static MinGW one (a single exe, only system DLLs); it runs commands through
 PowerShell, has no sandbox (only mode `full`), and its control API defaults to

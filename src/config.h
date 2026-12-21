@@ -49,6 +49,13 @@ typedef struct config {
   int ping_interval;            /* seconds, 0 — off */
   int max_ping_interval_factor; /* stretch cap, 0 — no stretch */
 
+  /* daemon log file: on Windows a default file is used; elsewhere only when
+     logFile is given (stderr/journal otherwise) */
+  char log_file[1024];
+  char log_level[16];      /* debug|info|warn|error; empty — CDSHNC_LOG/info */
+  int log_max_bytes;       /* rotate above this size; 0 — never */
+  int log_keep;            /* rotated files to keep (path.1 .. path.N) */
+
   /* the local control API */
   char control[512];       /* unix:/path or tcp:host:port; empty — the default */
   char arena_file[1024];   /* file backing for all big pools; empty — memory */

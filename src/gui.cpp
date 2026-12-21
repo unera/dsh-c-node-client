@@ -60,6 +60,7 @@ extern "C" {
 #include <unistd.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <fcntl.h>
 #define mkdir_one(p) mkdir((p), 0700)
 #define PATH_SEP '/'
 #endif
@@ -493,12 +494,29 @@ static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
   return size * nmemb;
 }
 
+static string control_file_path() {
+  string sep = (g_cfg.home[0] && strchr(g_cfg.home, '\\')) ? "\\" : "/";
+  return string(g_cfg.home) + sep + "c-dshnc.control";
+}
+
+static string ctl_address() {
+  /* the daemon writes the actual listener address here (tcp:127.0.0.1:0 gets
+     a random port on Windows, so config alone is not enough) */
+  string txt;
+  if (read_file(control_file_path(), txt)) {
+    size_t end = txt.find('\n');
+    string line = trim_copy(end == string::npos ? txt : txt.substr(0, end));
+    if (line.rfind("unix:", 0) == 0 || line.rfind("tcp:", 0) == 0) return line;
+  }
+  return g_cfg.control[0] ? string(g_cfg.control) : string();
+}
+
 static bool ctl_request(const char *method, const char *path, const string &body,
                         long *status, string &answer, string &err) {
   CURL *h = curl_easy_init();
   if (!h) { err = "curl_easy_init failed"; return false; }
   char url[1400];
-  string ctl = g_cfg.control[0] ? g_cfg.control : "";
+  string ctl = ctl_address();
   if (ctl.rfind("unix:", 0) == 0) {
     snprintf(url, sizeof(url), "http://localhost%s", path);
     curl_easy_setopt(h, CURLOPT_UNIX_SOCKET_PATH, ctl.c_str() + 5);
@@ -535,6 +553,7 @@ static bool ctl_request(const char *method, const char *path, const string &body
 }
 
 static string g_status_text;
+static string g_daemon_log_file;
 
 static bool refresh_status_raw() {
   string answer, err;
@@ -558,6 +577,7 @@ static bool refresh_status_raw() {
   int announced = json_bool(json_obj_get(v, "announced"), 0);
   int node = json_num(json_obj_get(v, "nodeId"), 0);
   int epoch = json_num(json_obj_get(v, "epoch"), 0);
+  g_daemon_log_file = json_str(json_obj_get(v, "logFile"), "");
   string s = sfmt(T("демон: pid=%d, c-dshnc %s · %s · %s",
                     "daemon: pid=%d, c-dshnc %s · %s · %s",
                     "守护进程：pid=%d, c-dshnc %s · %s · %s"), pid, ver, srv,
@@ -637,6 +657,13 @@ struct Ui {
   Fl_Check_Button *autostart = NULL;
   Fl_Choice *autostart_kind = NULL;
   Fl_Output *autostart_info = NULL;
+  Fl_Input *log_file = NULL;
+  Fl_Choice *log_level = NULL;
+  Fl_Input *log_max_bytes = NULL;
+  Fl_Input *log_keep = NULL;
+  Fl_Text_Buffer *daemon_log_buf = NULL;
+  Fl_Text_Display *daemon_log_view = NULL;
+  Fl_Button *start_btn = NULL;
   Fl_Button *save = NULL;
   Fl_Button *save_restart = NULL;
   Fl_Button *reload_btn = NULL;
@@ -675,6 +702,16 @@ static void gui_log(const string &text) {
 static void set_msg(const string &text) { gui_log(text); }
 
 static int g_daemon_up = -1;
+static bool g_can_start = false; /* "Reload" was pressed in this GUI session */
+
+static bool config_file_exists() {
+  FILE *fp = fopen(g_cfg.config_path, "rb");
+  if (!fp) return false;
+  fclose(fp);
+  return true;
+}
+
+static void update_daemon_buttons(bool up);
 
 static bool refresh_status_label() {
   bool up = refresh_status_raw();
@@ -684,11 +721,174 @@ static bool refresh_status_label() {
                                   : g_status_text);
   }
   g_daemon_up = up ? 1 : 0;
-  if (g_ui.save_restart) {
-    if (up) g_ui.save_restart->activate();
-    else g_ui.save_restart->deactivate();
-  }
+  update_daemon_buttons(up);
   return up;
+}
+
+static void update_daemon_buttons(bool up) {
+  bool busy = g_ui.busy_on;
+  if (g_ui.save_restart) {
+    if (up) {
+      g_ui.save_restart->show();
+      if (busy) g_ui.save_restart->deactivate(); else g_ui.save_restart->activate();
+    } else {
+      g_ui.save_restart->deactivate();
+      g_ui.save_restart->hide();
+    }
+  }
+  if (g_ui.start_btn) {
+    bool show = !up && g_can_start && config_file_exists();
+    if (show) {
+      g_ui.start_btn->show();
+      if (busy) g_ui.start_btn->deactivate(); else g_ui.start_btn->activate();
+    } else {
+      g_ui.start_btn->deactivate();
+      g_ui.start_btn->hide();
+    }
+  }
+  if (g_ui.win) g_ui.win->redraw();
+}
+
+/* ── daemon start and daemon log tab ─────────────────────────────────── */
+
+static bool find_daemon_exe(string &out) {
+#ifdef _WIN32
+  char me[2048];
+  DWORD n = GetModuleFileNameA(NULL, me, sizeof(me));
+  if (n > 0 && n < sizeof(me)) {
+    me[n] = '\0';
+    char *slash = strrchr(me, '\\');
+    char *fs = strrchr(me, '/');
+    if (fs && (!slash || fs > slash)) slash = fs;
+    if (slash) {
+      *(slash + 1) = '\0';
+      out = string(me) + "c-dshnc.exe";
+      if (GetFileAttributesA(out.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    }
+  }
+  out = "c-dshnc.exe";
+  return true;
+#else
+  char me[2048];
+  ssize_t n = readlink("/proc/self/exe", me, sizeof(me) - 1);
+  if (n > 0) {
+    me[n] = '\0';
+    char *slash = strrchr(me, '/');
+    if (slash) {
+      *(slash + 1) = '\0';
+      string cand = string(me) + "c-dshnc";
+      if (access(cand.c_str(), X_OK) == 0) { out = cand; return true; }
+    }
+  }
+  out = "c-dshnc";
+  return true;
+#endif
+}
+
+static bool spawn_daemon(const string &exe, string &err) {
+#ifdef _WIN32
+  string cmd = "\"" + exe + "\" -c \"" + string(g_cfg.config_path) + "\"";
+  STARTUPINFOA si;
+  PROCESS_INFORMATION pi;
+  ZeroMemory(&si, sizeof(si));
+  ZeroMemory(&pi, sizeof(pi));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  if (g_home[0]) SetEnvironmentVariableA("DSHNC_HOME", g_home.c_str());
+  DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+  BOOL ok = CreateProcessA(exe.c_str(), (LPSTR)cmd.c_str(), NULL, NULL, FALSE, flags, NULL, NULL, &si, &pi);
+  if (!ok) {
+    err = sfmt("CreateProcess failed: %lu", (unsigned long)GetLastError());
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+#else
+  pid_t pid = fork();
+  if (pid < 0) { err = strerror(errno); return false; }
+  if (pid == 0) {
+    setsid();
+    int fd = open("/dev/null", O_RDWR);
+    if (fd >= 0) {
+      dup2(fd, 0); dup2(fd, 1); dup2(fd, 2);
+      if (fd > 2) close(fd);
+    }
+    if (g_home[0]) setenv("DSHNC_HOME", g_home.c_str(), 1);
+    execlp(exe.c_str(), exe.c_str(), "-c", g_cfg.config_path, (char *)NULL);
+    _exit(127);
+  }
+  return true;
+#endif
+}
+
+static void start_refresh_timer(void *) {
+  refresh_status_label();
+}
+
+static void cb_start_daemon(Fl_Widget *, void *) {
+  if (!config_file_exists()) {
+    set_msg(T("нет config.yaml — запускать нечего", "no config.yaml — nothing to start", "没有 config.yaml——无法启动"));
+    return;
+  }
+  string exe, err;
+  find_daemon_exe(exe);
+  if (spawn_daemon(exe, err)) {
+    set_msg(T("демон запущен", "daemon started", "守护进程已启动"));
+    Fl::add_timeout(0.8, start_refresh_timer, NULL);
+  } else {
+    set_msg(sfmt(T("не удалось запустить демон: %s", "cannot start the daemon: %s", "无法启动守护进程：%s"), err.c_str()));
+  }
+}
+
+static string daemon_log_path() {
+  if (g_daemon_up == 1 && !g_daemon_log_file.empty()) return g_daemon_log_file;
+  if (g_cfg.log_file[0]) return g_cfg.log_file;
+  return "";
+}
+
+static void daemon_log_refresh_ui() {
+  if (!g_ui.daemon_log_buf) return;
+  string path = daemon_log_path();
+  string text;
+  if (path.empty()) {
+    text = T("(лог в файл не пишется — укажите файл лога)",
+             "(the log is not written to a file — set a log file)",
+             "（日志未写入文件——请指定日志文件）");
+  } else {
+    string raw;
+    if (read_file(path, raw)) {
+      if (raw.size() > 32768) raw = raw.substr(raw.size() - 32768);
+      text = raw;
+    } else {
+      text = sfmt(T("(файл лога не найден: %s)", "(log file not found: %s)", "（未找到日志文件：%s）"), path.c_str());
+    }
+  }
+  g_ui.daemon_log_buf->text(text.c_str());
+  if (g_ui.daemon_log_view) {
+    g_ui.daemon_log_view->insert_position(g_ui.daemon_log_buf->length());
+    g_ui.daemon_log_view->show_insert_position();
+  }
+}
+
+static void cb_daemon_log_refresh(Fl_Widget *, void *) {
+  refresh_status_label();
+  daemon_log_refresh_ui();
+}
+
+static void cb_daemon_log_rotate(Fl_Widget *, void *) {
+  long st = 0;
+  string ans, err;
+  string body = "{\"id\":1,\"method\":\"log.rotate\",\"params\":{}}";
+  if (ctl_request("POST", "/rpc", body, &st, ans, err) && st == 200 &&
+      ans.find("\"ok\":true") != string::npos) {
+    gui_log(T("лог ротирован", "log rotated", "日志已轮转"));
+  } else {
+    string why = !err.empty() ? err : (ans.empty() ? string(T("нет ответа", "no answer", "无响应")) : ans);
+    gui_log(string(T("не удалось ротировать лог: ", "cannot rotate the log: ", "无法轮转日志：")) + why);
+  }
+  daemon_log_refresh_ui();
 }
 
 /* ── busy indicator: disable the form and spin while something long runs ── */
@@ -711,6 +911,7 @@ static void start_busy(const string &text) {
   if (g_ui.tabs) g_ui.tabs->deactivate();
   if (g_ui.save) g_ui.save->deactivate();
   if (g_ui.save_restart) g_ui.save_restart->deactivate();
+  if (g_ui.start_btn) g_ui.start_btn->deactivate();
   if (g_ui.reload_btn) g_ui.reload_btn->deactivate();
   if (g_ui.exit_btn) g_ui.exit_btn->deactivate();
   if (g_ui.refresh_top) g_ui.refresh_top->deactivate();
@@ -732,10 +933,7 @@ static void stop_busy() {
   if (g_ui.reload_btn) g_ui.reload_btn->activate();
   if (g_ui.exit_btn) g_ui.exit_btn->activate();
   if (g_ui.refresh_top) g_ui.refresh_top->activate();
-  if (g_ui.save_restart) {
-    if (g_daemon_up == 1) g_ui.save_restart->activate();
-    else g_ui.save_restart->deactivate();
-  }
+  update_daemon_buttons(g_daemon_up == 1);
   Fl::flush();
   if (g_ui.win) g_ui.win->redraw();
 }
@@ -1366,6 +1564,7 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
 
 static const char *kModeVals[] = { "ro", "rw", "full" };
 static const char *kApproverVals[] = { "none", "local", "server", "dsh-node" };
+static const char *kLogLevelVals[] = { "", "debug", "info", "warn", "error" };
 
 static void choice_set_values(Fl_Choice *c, const char **vals, int count, const char *current) {
   if (!c) return;
@@ -1488,7 +1687,14 @@ static void fill_settings() {
   if (g_ui.ext_presets) g_ui.ext_presets->value(0);
   update_approval_visibility();
   g_ui.ttl->value(sfmt("%d", g_cfg.approval_ttl_seconds).c_str());
+  if (g_ui.log_file) {
+    g_ui.log_file->value(g_cfg.log_file);
+    choice_set_values(g_ui.log_level, kLogLevelVals, 5, g_cfg.log_level);
+    g_ui.log_max_bytes->value(sfmt("%d", g_cfg.log_max_bytes).c_str());
+    g_ui.log_keep->value(sfmt("%d", g_cfg.log_keep).c_str());
+  }
   approvals_refresh_ui();
+  daemon_log_refresh_ui();
   update_autostart_label(true);
 }
 
@@ -1556,6 +1762,12 @@ static bool save_settings() {
   yaml_set_scalar(lines, "pingInterval", g_ui.ping->value());
   yaml_set_scalar(lines, "maxPingIntervalFactor", g_ui.ping_factor->value());
   yaml_set_scalar(lines, "approvalTtlSeconds", g_ui.ttl->value());
+  if (g_ui.log_file) {
+    yaml_set_scalar(lines, "logFile", yaml_quote(g_ui.log_file->value()));
+    yaml_set_scalar(lines, "logLevel", yaml_quote(choice_value(g_ui.log_level, kLogLevelVals, 5)));
+    yaml_set_scalar(lines, "logMaxBytes", g_ui.log_max_bytes->value());
+    yaml_set_scalar(lines, "logKeep", g_ui.log_keep->value());
+  }
 
   vector<string> sig;
   sig.push_back("signals"); sig.push_back("int"); sig.push_back("timeout");
@@ -1630,6 +1842,8 @@ static void cb_reload(Fl_Widget *, void *) {
     return;
   }
   fill_settings();
+  g_can_start = true;
+  refresh_status_label();
   gui_log(T("конфигурация перечитана", "configuration reloaded", "配置已重新读取"));
 }
 
@@ -2182,6 +2396,45 @@ static void build_ui() {
   ap_clr->callback(cb_approvals_clear);
   t_saved->end();
 
+  /* ── Логи демона ── */
+  Fl_Group *t_logs = new Fl_Group(10, 34, W - 20, 450, T("Логи", "Logs", "日志"));
+  y = 48;
+  hint(FX, y, 590, 56,
+       T("Лог демона: файл, уровень и авто-ротация. На Windows по умолчанию c-dshnc.log в каталоге конфига;\n"
+         "на других ОС пусто = только stderr/journal. Кнопка «Ротировать лог» вызывает log.rotate демона.",
+         "Daemon log: file, level and auto-rotation. On Windows the default is c-dshnc.log in the config dir;\n"
+         "elsewhere empty = stderr/journal only. “Rotate log” calls the daemon's log.rotate method.",
+         "守护进程日志：文件、级别和自动轮转。Windows 默认在配置目录下写入 c-dshnc.log；\n"
+         "其他系统留空 = 仅 stderr/journal。“轮转日志”调用守护进程的 log.rotate。")); 
+  y += 64;
+  label(LX, y, LW, T("Файл лога", "Log file", "日志文件"));
+  g_ui.log_file = new Fl_Input(FX, y, 560, 26);
+  y += 34;
+  label(LX, y, LW, T("Уровень", "Level", "级别"));
+  g_ui.log_level = new Fl_Choice(FX, y, 180, 26);
+  g_ui.log_level->add(T("по умолчанию", "default", "默认"));
+  g_ui.log_level->add("debug");
+  g_ui.log_level->add("info");
+  g_ui.log_level->add("warn");
+  g_ui.log_level->add("error");
+  y += 34;
+  label(LX, y, LW, T("Ротация после, байт", "Rotate after, bytes", "轮转阈值，字节"));
+  g_ui.log_max_bytes = new Fl_Input(FX, y, 180, 26);
+  y += 34;
+  label(LX, y, LW, T("Хранить файлов", "Files to keep", "保留文件数"));
+  g_ui.log_keep = new Fl_Input(FX, y, 100, 26);
+  y += 40;
+  label(LX, y, LW, T("Хвост лога", "Log tail", "日志尾部"));
+  g_ui.daemon_log_buf = new Fl_Text_Buffer();
+  g_ui.daemon_log_view = new Fl_Text_Display(FX, y, 430, 160);
+  g_ui.daemon_log_view->buffer(g_ui.daemon_log_buf);
+  g_ui.daemon_log_view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+  Fl_Button *log_ref = new Fl_Button(FX + 440, y, 130, 28, T("Обновить", "Refresh", "刷新"));
+  log_ref->callback(cb_daemon_log_refresh);
+  Fl_Button *log_rot = new Fl_Button(FX + 440, y + 34, 130, 28, T("Ротировать лог", "Rotate log", "轮转日志"));
+  log_rot->callback(cb_daemon_log_rotate);
+  t_logs->end();
+
   /* ── Прочее ── */
   Fl_Group *t_misc = new Fl_Group(10, 34, W - 20, 450, T("Прочее", "Misc", "其他"));
   y = 48;
@@ -2224,6 +2477,10 @@ static void build_ui() {
   g_ui.save->callback(cb_save);
   g_ui.save_restart = new Fl_Button(125, 588, 220, 30, T("Сохранить и перезапустить", "Save and restart", "保存并重启"));
   g_ui.save_restart->callback(cb_save_restart);
+  g_ui.save_restart->hide();
+  g_ui.start_btn = new Fl_Button(125, 588, 220, 30, T("Запустить", "Start", "启动"));
+  g_ui.start_btn->callback(cb_start_daemon);
+  g_ui.start_btn->hide();
   g_ui.reload_btn = new Fl_Button(350, 588, 110, 30, T("Перечитать", "Reload", "重新读取"));
   g_ui.reload_btn->callback(cb_reload);
   g_ui.busy = new Fl_Box(470, 588, 290, 30, "");

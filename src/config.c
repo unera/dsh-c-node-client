@@ -166,6 +166,10 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     take_scalar(&doc, root, "control", cfg->control, sizeof(cfg->control));
     take_scalar(&doc, root, "arenaFile", cfg->arena_file, sizeof(cfg->arena_file));
     take_scalar(&doc, root, "controlToken", cfg->control_token, sizeof(cfg->control_token));
+    take_scalar(&doc, root, "logFile", cfg->log_file, sizeof(cfg->log_file));
+    take_scalar(&doc, root, "logLevel", cfg->log_level, sizeof(cfg->log_level));
+    cfg->log_max_bytes = take_int(&doc, root, "logMaxBytes", cfg->log_max_bytes);
+    cfg->log_keep = take_int(&doc, root, "logKeep", cfg->log_keep);
     cfg->max_concurrent = take_int(&doc, root, "maxConcurrent", cfg->max_concurrent);
     cfg->arena_bytes = take_int(&doc, root, "arenaBytes", cfg->arena_bytes);
     cfg->control_slots = take_int(&doc, root, "controlSlots", cfg->control_slots);
@@ -311,6 +315,8 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   cfg->control_slots = 5;
   cfg->ping_interval = 0;
   cfg->max_ping_interval_factor = 0;
+  cfg->log_max_bytes = 1024 * 1024;
+  cfg->log_keep = 3;
 
   read_config_file(cfg, err, errsz);
   if (err && err[0]) return -1;
@@ -326,6 +332,13 @@ int config_load(config_t *cfg, const char *home_override, const char *config_fil
   if (cfg->arena_bytes > 64 * 1024 * 1024) cfg->arena_bytes = 64 * 1024 * 1024;
   if (cfg->control_slots < 1) cfg->control_slots = 1;
   if (cfg->control_slots > 64) cfg->control_slots = 64;
+  if (cfg->log_max_bytes < 0) cfg->log_max_bytes = 0;
+  if (cfg->log_max_bytes > 1024 * 1024 * 1024) cfg->log_max_bytes = 1024 * 1024 * 1024;
+  if (cfg->log_keep < 0) cfg->log_keep = 0;
+  if (cfg->log_keep > 64) cfg->log_keep = 64;
+#ifdef _WIN32
+  if (!cfg->log_file[0]) snprintf(cfg->log_file, sizeof(cfg->log_file), "%s\\c-dshnc.log", cfg->home);
+#endif
   config_default_control(cfg);
   return 0;
 }

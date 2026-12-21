@@ -25,6 +25,18 @@ void log_set_level(log_level_t level);
 log_level_t log_get_level(void);
 void log_set_sink(log_sink_t sink, void *ud);
 const char *log_level_name(log_level_t level);
+
+/** Also write log lines to `path` (append), rotating at `max_bytes` into
+ *  `path.1 .. path.N` (keep=N); max_bytes <= 0 disables automatic rotation.
+ *  Returns 0 or -1 with a message in `err`. */
+int log_file_open(const char *path, long long max_bytes, int keep, char *err, size_t errsz);
+void log_file_close(void);
+/** Rotate now: path -> path.1, ...; reopen the file. */
+int log_file_rotate(char *err, size_t errsz);
+const char *log_file_path(void);
+long long log_file_bytes(void);
+long long log_file_max_bytes(void);
+int log_file_keep(void);
 /** Parse "debug" | "info" | "warn" | "error"; returns -1 when unknown. */
 int log_level_parse(const char *name, log_level_t *out);
 
