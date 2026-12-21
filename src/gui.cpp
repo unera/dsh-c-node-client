@@ -1187,6 +1187,13 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   deny.shortcut(FL_Escape);
   win.end();
   win.set_modal();
+  {
+    int sx = 0, sy = 0, sw = 0, sh = 0;
+    Fl::screen_work_area(sx, sy, sw, sh);
+    int px = sx + (sw > W ? (sw - W) / 2 : 0);
+    int py = sy + (sh > H ? (sh - H) / 2 : 0);
+    win.position(px, py);
+  }
   win.show();
   if (ttl > 0) Fl::add_timeout(1.0, approve_timer, &ctx);
   while (win.shown()) Fl::wait(0.2);
