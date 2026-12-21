@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(c-dshnc VERSION 0.1.10 LANGUAGES C)
+project(c-dshnc VERSION 0.1.11 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -203,7 +203,35 @@ if (CDSHNC_BUILD_GUI)
     if (YAML_STATIC_INCLUDE_DIR)
       target_include_directories(c-dshnc-gui PRIVATE ${YAML_STATIC_INCLUDE_DIR})
     endif ()
-    target_link_libraries(c-dshnc-gui PRIVATE ${FLTK_LIBRARIES} ${YAML_TARGET} ${CURL_TARGET})
+    # On Linux prefer the static FLTK archive: the GUI then needs only the X11
+    # runtime libraries that a desktop already has, not a libfltk package.  The
+    # libs are located by their versioned SONAME files, so no X11 -dev packages
+    # are needed to build.
+    find_file(CDSHNC_FLTK_STATIC_LIB NAMES libfltk.a PATHS
+      /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib)
+    set(_fltk_xlibs "")
+    set(_fltk_xlibs_ok TRUE)
+    if (CDSHNC_FLTK_STATIC_LIB AND UNIX AND NOT APPLE)
+      foreach (_xl "libX11.so.6" "libXft.so.2" "libfontconfig.so.1" "libfreetype.so.6"
+                   "libXrender.so.1" "libXext.so.6" "libXfixes.so.3" "libXinerama.so.1"
+                   "libXcursor.so.1" "libXi.so.6")
+        find_file(_found_${_xl} NAMES ${_xl} PATHS
+          /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu /usr/lib /usr/local/lib)
+        if (NOT _found_${_xl})
+          set(_fltk_xlibs_ok FALSE)
+        else ()
+          list(APPEND _fltk_xlibs ${_found_${_xl}})
+        endif ()
+      endforeach ()
+    else ()
+      set(_fltk_xlibs_ok FALSE)
+    endif ()
+    if (_fltk_xlibs_ok)
+      target_link_libraries(c-dshnc-gui PRIVATE
+        ${CDSHNC_FLTK_STATIC_LIB} ${_fltk_xlibs} pthread dl m ${YAML_TARGET} ${CURL_TARGET})
+    else ()
+      target_link_libraries(c-dshnc-gui PRIVATE ${FLTK_LIBRARIES} ${YAML_TARGET} ${CURL_TARGET})
+    endif ()
     foreach (dep ${CURL_TARGET} ${YAML_TARGET})
       if (TARGET ${dep})
         get_target_property(dep_inc ${dep} INTERFACE_INCLUDE_DIRECTORIES)

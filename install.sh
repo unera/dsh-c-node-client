@@ -64,7 +64,7 @@ if [ -n "$asset_gui" ]; then
   if curl -fsSL "${base}/${asset_gui}" -o "$gtmp" 2>/dev/null; then
     chmod +x "$gtmp"
     mv -f "$gtmp" "$gdest"
-    echo "installed ${gdest} (GUI; needs FLTK runtime: libfltk1.3 / fltk)"
+    echo "installed ${gdest} (GUI; needs X11 runtime libraries)"
   else
     rm -f "$gtmp"
   fi
