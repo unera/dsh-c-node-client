@@ -45,6 +45,7 @@ extern "C" {
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -321,7 +322,7 @@ static bool ctl_request(const char *method, const char *path, const string &body
   return rc == CURLE_OK;
 }
 
-static bool refresh_status_label() {
+static bool refresh_status_raw() {
   string answer, err;
   long st = 0;
   if (!ctl_request("GET", "/api/status", "", &st, answer, err) || st != 200) {
@@ -340,7 +341,7 @@ static bool refresh_status_label() {
   int announced = json_bool(json_obj_get(v, "announced"), 0);
   int node = json_num(json_obj_get(v, "nodeId"), 0);
   int epoch = json_num(json_obj_get(v, "epoch"), 0);
-  string s = sfmt("демон: запущен pid=%d, c-dshnc %s · сервер %s · %s", pid, ver, srv,
+  string s = sfmt("демон: pid=%d, c-dshnc %s · %s · %s", pid, ver, srv,
                   online ? "online" : (announced ? "websocket offline" : "не подключён"));
   if (node) s += sfmt(" · node=%d", node);
   s += sfmt(" · epoch=%d", epoch);
@@ -394,22 +395,62 @@ struct Ui {
   Fl_Window *win = NULL;
   Fl_Input *name = NULL, *workdir = NULL, *arena_file = NULL;
   Fl_Output *server = NULL, *id = NULL;
+  Fl_Input *aliases = NULL;
   Fl_Hold_Browser *roots = NULL;
   Fl_Choice *maxc = NULL, *basec = NULL, *approver = NULL;
   Fl_Input *approver_node = NULL;
   Fl_Input *arena_bytes = NULL, *max_conc = NULL, *ping = NULL, *ping_factor = NULL;
   Fl_Input *sig_int = NULL, *sig_term = NULL;
-  Fl_Check_Button *builtin = NULL;
-  Fl_Button *ext_test_btn = NULL;
+  Fl_Choice *approval_mode = NULL;
+  Fl_Box *ext_lbl = NULL;
   Fl_Input *ext_cmd = NULL, *ttl = NULL;
   Fl_Check_Button *autostart = NULL;
+  Fl_Choice *autostart_kind = NULL;
   Fl_Output *autostart_info = NULL;
-  Fl_Output *msg = NULL;
+  Fl_Button *save_restart = NULL;
+  Fl_Button *exit_btn = NULL;
+  Fl_Text_Buffer *log_buf = NULL;
+  Fl_Text_Display *log_view = NULL;
   vector<string> roots_model;
 } g_ui;
 
-static void set_msg(const string &text) {
-  if (g_ui.msg) g_ui.msg->value(text.c_str());
+/* ── the GUI log: a four-line read-only text area outside the tabs ───── */
+
+static void gui_log(const string &text) {
+  if (!g_ui.log_buf) return;
+  time_t t = time(NULL);
+  struct tm tmv;
+#ifdef _WIN32
+  localtime_s(&tmv, &t);
+#else
+  localtime_r(&t, &tmv);
+#endif
+  char ts[16];
+  strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
+  string line = string("[") + ts + "] " + text + "\n";
+  g_ui.log_buf->append(line.c_str());
+  if (g_ui.log_view) {
+    g_ui.log_view->insert_position(g_ui.log_buf->length());
+    g_ui.log_view->show_insert_position();
+  }
+}
+
+static void set_msg(const string &text) { gui_log(text); }
+
+static int g_daemon_up = -1;
+
+static bool refresh_status_label() {
+  bool up = refresh_status_raw();
+  if (up != (g_daemon_up == 1)) {
+    gui_log(up ? (g_status ? g_status->value() : string("демон запущен"))
+               : string("демон не запущен (control API недоступен)"));
+  }
+  g_daemon_up = up ? 1 : 0;
+  if (g_ui.save_restart) {
+    if (up) g_ui.save_restart->activate();
+    else g_ui.save_restart->deactivate();
+  }
+  return up;
 }
 
 /* ── roots browser with drag-and-drop ────────────────────────────────── */
@@ -469,80 +510,154 @@ static void roots_sync() {
   for (const string &r : g_ui.roots_model) g_ui.roots->add(r.c_str());
 }
 
-/* ── autostart (per-OS) ──────────────────────────────────────────────── */
+/* ── autostart: per-OS methods, chosen in the select ─────────────────── */
+
+static bool run_quiet(const string &cmd) {
+  return system((cmd + " >/dev/null 2>&1").c_str()) == 0;
+}
+
+static bool file_exists(const string &p) {
+  struct stat st;
+  return stat(p.c_str(), &st) == 0;
+}
+
+static string home_dir() {
+  const char *h = getenv("HOME");
+#ifdef _WIN32
+  if (!h || !*h) h = getenv("USERPROFILE");
+#endif
+  return string(h && *h ? h : ".");
+}
+
+static string node_bin_path() {
+  return sibling_bin("c-dshnc");
+}
 
 #if !defined(_WIN32) && !defined(__APPLE__)
-static string linux_unit_name() {
-  string dir = string(g_cfg.home);
-  string u1 = dir + "/.dshnc-none";
-  (void)u1;
-  const char *home = getenv("HOME");
-  string user_units = string(home ? home : ".") + "/.config/systemd/user/";
-  struct stat st;
-  if (stat((user_units + "dshnc.service").c_str(), &st) == 0) return "dshnc.service";
-  if (stat((user_units + "c-dshnc.service").c_str(), &st) == 0) return "c-dshnc.service";
+static string linux_user_unit_name() {
+  string dir = home_dir() + "/.config/systemd/user/";
+  if (file_exists(dir + "dshnc.service")) return "dshnc.service";
+  if (file_exists(dir + "c-dshnc.service")) return "c-dshnc.service";
   return "c-dshnc.service";
 }
 
-static bool run_quiet(const string &cmd) {
-  int rc = system((cmd + " >/dev/null 2>&1").c_str());
-  return rc == 0;
+static string systemd_unit_text() {
+  return "[Unit]\n"
+         "Description=c-dshnc node client\n"
+         "After=network.target\n\n"
+         "[Service]\n"
+         "ExecStart=" + node_bin_path() + "\n"
+         "Restart=always\n"
+         "RestartSec=5\n\n"
+         "[Install]\n"
+         "WantedBy=default.target\n";
 }
 
-static bool autostart_enabled() {
-  string unit = linux_unit_name();
-  return run_quiet("systemctl --user is-enabled " + unit);
+static int autostart_count() { return 3; }
+static const char *autostart_label(int i) {
+  static const char *labels[] = { "systemd --user", "systemd (system)", "XDG autostart (GNOME/KDE)" };
+  return labels[i >= 0 && i < 3 ? i : 0];
 }
 
-static bool autostart_apply(bool enable, string &err) {
-  string unit = linux_unit_name();
-  const char *home = getenv("HOME");
-  string dir = string(home ? home : ".") + "/.config/systemd/user";
-  string path = dir + "/" + unit;
-  if (enable) {
-    struct stat st;
-    if (stat(path.c_str(), &st) != 0) {
-      mkdirs(dir);
-      string bin = sibling_bin("c-dshnc");
-      /* if the gui was installed as c-dshnc-gui.c? keep the derived path */
-      string text = "[Unit]\n"
-                    "Description=c-dshnc node client\n"
-                    "After=network.target\n\n"
-                    "[Service]\n"
-                    "ExecStart=" + bin + "\n"
-                    "Restart=always\n"
-                    "RestartSec=5\n\n"
-                    "[Install]\n"
-                    "WantedBy=default.target\n";
-      if (!write_file_mode(path, text, 0600)) { err = "не удалось записать " + path; return false; }
+static string autostart_kind_info(int i) {
+  if (i == 1) return "systemd (system) · /etc/systemd/system/c-dshnc.service";
+  if (i == 2) return "XDG autostart · " + home_dir() + "/.config/autostart/c-dshnc.desktop";
+  return "systemd --user · " + home_dir() + "/.config/systemd/user/" + linux_user_unit_name();
+}
+
+static bool autostart_kind_enabled(int i) {
+  if (i == 0) return run_quiet("systemctl --user is-enabled " + linux_user_unit_name());
+  if (i == 1) return run_quiet("systemctl is-enabled c-dshnc.service");
+  if (i == 2) return file_exists(home_dir() + "/.config/autostart/c-dshnc.desktop");
+  return false;
+}
+
+static bool autostart_kind_apply(int i, bool enable, string &err) {
+  if (i == 0) {
+    string unit = linux_user_unit_name();
+    string dir = home_dir() + "/.config/systemd/user";
+    string path = dir + "/" + unit;
+    if (enable) {
+      if (!file_exists(path)) {
+        mkdirs(dir);
+        if (!write_file_mode(path, systemd_unit_text(), 0600)) {
+          err = "не удалось записать " + path;
+          return false;
+        }
+      }
+      if (!run_quiet("systemctl --user daemon-reload")) { err = "systemctl --user daemon-reload не сработал"; return false; }
+      if (!run_quiet("systemctl --user enable " + unit)) { err = "systemctl --user enable не сработал"; return false; }
+    } else {
+      if (!run_quiet("systemctl --user disable " + unit)) { err = "systemctl --user disable не сработал"; return false; }
     }
-    if (!run_quiet("systemctl --user daemon-reload")) { err = "systemctl --user daemon-reload не сработал"; return false; }
-    if (!run_quiet("systemctl --user enable " + unit)) { err = "systemctl --user enable не сработал"; return false; }
-  } else {
-    run_quiet("systemctl --user disable " + unit);
+    return true;
   }
-  return true;
+  if (i == 1) {
+    if (!run_quiet("command -v pkexec")) {
+      err = "нужен pkexec (PolicyKit) для системного автозапуска";
+      return false;
+    }
+    if (enable) {
+      string dir = home_dir() + "/.cache/c-dshnc-gui";
+      mkdirs(dir);
+      string tmp = dir + "/c-dshnc.service";
+      if (!write_file_mode(tmp, systemd_unit_text(), 0600)) { err = "не удалось записать временный юнит"; return false; }
+      string cmd = "pkexec sh -c 'install -m 0644 \"$1\" /etc/systemd/system/c-dshnc.service && "
+                   "systemctl daemon-reload && systemctl enable c-dshnc.service' sh '" + tmp + "' >/dev/null 2>&1";
+      if (system(cmd.c_str()) != 0) {
+        err = "системный юнит не включён (нужен root/polkit)";
+        return false;
+      }
+    } else {
+      if (system("pkexec systemctl disable c-dshnc.service >/dev/null 2>&1") != 0) {
+        err = "не удалось выключить системный юнит";
+        return false;
+      }
+    }
+    return true;
+  }
+  if (i == 2) {
+    string dir = home_dir() + "/.config/autostart";
+    string path = dir + "/c-dshnc.desktop";
+    if (enable) {
+      mkdirs(dir);
+      string text = "[Desktop Entry]\n"
+                    "Type=Application\n"
+                    "Name=c-dshnc\n"
+                    "Comment=dsh-nodes node client\n"
+                    "Exec=" + node_bin_path() + "\n"
+                    "Terminal=false\n"
+                    "X-GNOME-Autostart-enabled=true\n";
+      if (!write_file_mode(path, text, 0600)) { err = "не удалось записать " + path; return false; }
+    } else {
+      remove(path.c_str());
+    }
+    return true;
+  }
+  err = "неизвестный способ автозапуска";
+  return false;
 }
 #elif defined(__APPLE__)
 static const char *kMacLabel = "ru.uvw.c-dshnc";
 static string mac_plist_path() {
-  const char *home = getenv("HOME");
-  return string(home ? home : ".") + "/Library/LaunchAgents/" + kMacLabel + ".plist";
+  return home_dir() + "/Library/LaunchAgents/" + kMacLabel + ".plist";
 }
-static bool autostart_enabled() {
+static int autostart_count() { return 1; }
+static const char *autostart_label(int) { return "LaunchAgent"; }
+static string autostart_kind_info(int) { return "LaunchAgent · " + mac_plist_path(); }
+static bool autostart_kind_enabled(int) {
   return system(("launchctl print gui/$(id -u)/" + string(kMacLabel) + " >/dev/null 2>&1").c_str()) == 0;
 }
-static bool autostart_apply(bool enable, string &err) {
+static bool autostart_kind_apply(int, bool enable, string &err) {
   string path = mac_plist_path();
   if (enable) {
     string dir = path.substr(0, path.find_last_of('/'));
     mkdirs(dir);
-    string bin = sibling_bin("c-dshnc");
     string text = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
       "<plist version=\"1.0\"><dict>\n"
       "  <key>Label</key><string>" + string(kMacLabel) + "</string>\n"
-      "  <key>ProgramArguments</key><array><string>" + bin + "</string></array>\n"
+      "  <key>ProgramArguments</key><array><string>" + node_bin_path() + "</string></array>\n"
       "  <key>RunAtLoad</key><true/>\n"
       "  <key>KeepAlive</key><true/>\n"
       "</dict></plist>\n";
@@ -559,14 +674,17 @@ static bool autostart_apply(bool enable, string &err) {
 #else
 static const char *kWinRunKey = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static const char *kWinValue = "c-dshnc";
-static bool autostart_enabled() {
+static int autostart_count() { return 1; }
+static const char *autostart_label(int) { return "HKCU Run"; }
+static string autostart_kind_info(int) { return "HKCU\\...\\Run · " + string(kWinValue); }
+static bool autostart_kind_enabled(int) {
   HKEY k;
   if (RegOpenKeyExA(HKEY_CURRENT_USER, kWinRunKey, 0, KEY_READ, &k) != ERROR_SUCCESS) return false;
   bool yes = RegQueryValueExA(k, kWinValue, NULL, NULL, NULL, NULL) == ERROR_SUCCESS;
   RegCloseKey(k);
   return yes;
 }
-static bool autostart_apply(bool enable, string &err) {
+static bool autostart_kind_apply(int, bool enable, string &err) {
   HKEY k;
   if (RegCreateKeyExA(HKEY_CURRENT_USER, kWinRunKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) {
     err = "не удалось открыть ключ автозапуска Windows";
@@ -574,7 +692,7 @@ static bool autostart_apply(bool enable, string &err) {
   }
   bool ok;
   if (enable) {
-    string cmd = "\"" + sibling_bin("c-dshnc") + "\"";
+    string cmd = "\"" + node_bin_path() + "\"";
     ok = RegSetValueExA(k, kWinValue, 0, REG_SZ, (const BYTE *)cmd.c_str(), (DWORD)(cmd.size() + 1)) == ERROR_SUCCESS;
   } else {
     ok = RegDeleteValueA(k, kWinValue) == ERROR_SUCCESS;
@@ -585,18 +703,20 @@ static bool autostart_apply(bool enable, string &err) {
 }
 #endif
 
-static void update_autostart_label() {
-  bool on = autostart_enabled();
-  g_ui.autostart->value(on ? 1 : 0);
-#if !defined(_WIN32) && !defined(__APPLE__)
-  string info = "systemd --user · " + linux_unit_name() +
-                " · " + (on ? "включён" : "выключен");
-#elif defined(__APPLE__)
-  string info = "LaunchAgent · " + mac_plist_path() + " · " + (on ? "включён" : "выключен");
-#else
-  string info = "HKCU\\...\\Run · " + string(kWinValue) + " · " + (on ? "включён" : "выключен");
-#endif
-  g_ui.autostart_info->value(info.c_str());
+static void update_autostart_label(bool initial) {
+  int active = -1;
+  for (int i = 0; i < autostart_count(); i++) {
+    if (autostart_kind_enabled(i)) { active = i; break; }
+  }
+  if (g_ui.autostart_kind) {
+    if (initial || active >= 0) g_ui.autostart_kind->value(active >= 0 ? active : 0);
+  }
+  if (g_ui.autostart) g_ui.autostart->value(active >= 0 ? 1 : 0);
+  if (g_ui.autostart_info) {
+    int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
+    string info = autostart_kind_info(sel) + " · " + (active >= 0 ? "включён" : "выключен");
+    g_ui.autostart_info->value(info.c_str());
+  }
 }
 
 /* ── approval dialog ─────────────────────────────────────────────────── */
@@ -736,25 +856,50 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
 
 /* ── settings: read into widgets and save back ───────────────────────── */
 
-static void choice_set(Fl_Choice *c, const char *v) {
+static const char *kModeVals[] = { "ro", "rw", "full" };
+static const char *kModeLabels[] = { "только чтение", "чтение и запись", "полный доступ" };
+static const char *kApproverVals[] = { "none", "local", "server", "dsh-node" };
+static const char *kApproverLabels[] = { "нет", "локально", "через DSH", "на другом узле" };
+
+static void choice_set_values(Fl_Choice *c, const char **vals, int count, const char *current) {
   if (!c) return;
-  for (int i = 0; i < c->size(); i++) {
-    if (c->text(i) && strcmp(c->text(i), v) == 0) { c->value(i); return; }
+  int pick = 0;
+  for (int i = 0; i < count; i++) {
+    if (current && strcmp(vals[i], current) == 0) { pick = i; break; }
   }
-  if (c->size() > 0) c->value(0);
+  c->value(pick);
+}
+
+static const char *choice_value(Fl_Choice *c, const char **vals, int count) {
+  if (!c) return vals[0];
+  int v = c->value();
+  if (v < 0 || v >= count) v = 0;
+  return vals[v];
+}
+
+static void update_approval_visibility() {
+  if (!g_ui.approval_mode) return;
+  bool ext = g_ui.approval_mode->value() == 1;
+  if (g_ui.ext_lbl) { if (ext) g_ui.ext_lbl->show(); else g_ui.ext_lbl->hide(); }
+  if (g_ui.ext_cmd) { if (ext) g_ui.ext_cmd->show(); else g_ui.ext_cmd->hide(); }
+  if (g_ui.win) g_ui.win->redraw();
 }
 
 static void fill_settings() {
   g_ui.name->value(g_cfg.name);
   g_ui.server->value(g_cfg.server[0] ? g_cfg.server : "(не задан)");
   g_ui.id->value(g_cfg.id[0] ? g_cfg.id : "(не задан)");
+  if (g_ui.aliases) {
+    g_ui.aliases->value("пока не поддерживается");
+    g_ui.aliases->deactivate();
+  }
   g_ui.workdir->value(g_cfg.workdir);
   g_ui.roots_model.clear();
   for (int i = 0; i < g_cfg.root_count; i++) g_ui.roots_model.push_back(g_cfg.roots[i]);
   roots_sync();
-  choice_set(g_ui.maxc, g_cfg.max[0] ? g_cfg.max : "rw");
-  choice_set(g_ui.basec, g_cfg.base[0] ? g_cfg.base : "rw");
-  choice_set(g_ui.approver, g_cfg.approver[0] ? g_cfg.approver : "none");
+  choice_set_values(g_ui.maxc, kModeVals, 3, g_cfg.max[0] ? g_cfg.max : "rw");
+  choice_set_values(g_ui.basec, kModeVals, 3, g_cfg.base[0] ? g_cfg.base : "rw");
+  choice_set_values(g_ui.approver, kApproverVals, 4, g_cfg.approver[0] ? g_cfg.approver : "none");
   g_ui.approver_node->value(g_cfg.approver_node_id ? sfmt("%ld", g_cfg.approver_node_id).c_str() : "");
   g_ui.arena_bytes->value(sfmt("%d", g_cfg.arena_bytes).c_str());
   g_ui.arena_file->value(g_cfg.arena_file);
@@ -763,13 +908,19 @@ static void fill_settings() {
   g_ui.ping_factor->value(sfmt("%d", g_cfg.max_ping_interval_factor).c_str());
   g_ui.sig_int->value(sfmt("%g", g_cfg.sigint_timeout).c_str());
   g_ui.sig_term->value(sfmt("%g", g_cfg.sigterm_timeout).c_str());
-  bool builtin = g_cfg.approval_command[0] && strcmp(g_cfg.approval_command, "builtin") == 0;
-  g_ui.builtin->value(builtin ? 1 : 0);
-  g_ui.ext_cmd->value(builtin ? "" : g_cfg.approval_command);
-  if (builtin) { g_ui.ext_cmd->deactivate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->deactivate(); }
-  else { g_ui.ext_cmd->activate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->activate(); }
+
+  int amode = 2; /* нет */
+  bool is_builtin = strcmp(g_cfg.approval_command, "builtin") == 0;
+  if (g_cfg.approval_enabled) {
+    if (is_builtin) amode = 0;
+    else if (g_cfg.approval_command[0]) amode = 1;
+    else amode = 2;
+  }
+  g_ui.approval_mode->value(amode);
+  g_ui.ext_cmd->value((!is_builtin && g_cfg.approval_command[0]) ? g_cfg.approval_command : "");
+  update_approval_visibility();
   g_ui.ttl->value(sfmt("%d", g_cfg.approval_ttl_seconds).c_str());
-  update_autostart_label();
+  update_autostart_label(true);
 }
 
 static bool save_settings() {
@@ -778,12 +929,18 @@ static bool save_settings() {
   vector<string> lines = text.empty() ? vector<string>() : split_lines(text);
   while (!lines.empty() && lines.back().empty()) lines.pop_back();
 
+  int amode = g_ui.approval_mode->value();
+  if (amode == 1 && (!g_ui.ext_cmd->value() || !*g_ui.ext_cmd->value())) {
+    gui_log("ошибка: выберите внешнюю команду для диалога подтверждения");
+    return false;
+  }
+
   yaml_set_scalar(lines, "name", yaml_quote(g_ui.name->value()));
   yaml_set_scalar(lines, "workdir", yaml_quote(g_ui.workdir->value()));
   yaml_set_roots(lines, g_ui.roots_model);
-  yaml_set_scalar(lines, "max", yaml_quote(g_ui.maxc->text() ? g_ui.maxc->text() : "rw"));
-  yaml_set_scalar(lines, "base", yaml_quote(g_ui.basec->text() ? g_ui.basec->text() : "rw"));
-  yaml_set_scalar(lines, "approver", yaml_quote(g_ui.approver->text() ? g_ui.approver->text() : "none"));
+  yaml_set_scalar(lines, "max", yaml_quote(choice_value(g_ui.maxc, kModeVals, 3)));
+  yaml_set_scalar(lines, "base", yaml_quote(choice_value(g_ui.basec, kModeVals, 3)));
+  yaml_set_scalar(lines, "approver", yaml_quote(choice_value(g_ui.approver, kApproverVals, 4)));
   const char *an = g_ui.approver_node->value();
   if (an && *an) yaml_set_scalar(lines, "approverNodeId", an);
   yaml_set_scalar(lines, "maxConcurrent", g_ui.max_conc->value());
@@ -799,14 +956,13 @@ static bool save_settings() {
   sig.clear(); sig.push_back("signals"); sig.push_back("term"); sig.push_back("timeout");
   yaml_set_path(lines, sig, g_ui.sig_term->value(), 0, lines.size(), 0);
 
-  bool builtin = g_ui.builtin->value() != 0;
   vector<string> p;
   p.push_back("ask"); p.push_back("local"); p.push_back("enabled");
-  yaml_set_path(lines, p, builtin ? "true" : "false", 0, lines.size(), 0);
-  if (builtin) {
+  yaml_set_path(lines, p, amode == 2 ? "false" : "true", 0, lines.size(), 0);
+  if (amode == 0) {
     p.clear(); p.push_back("ask"); p.push_back("local"); p.push_back("tool"); p.push_back("command");
     yaml_set_path(lines, p, "builtin", 0, lines.size(), 0);
-  } else if (g_ui.ext_cmd->value()[0]) {
+  } else if (amode == 1) {
     p.clear(); p.push_back("ask"); p.push_back("local"); p.push_back("tool"); p.push_back("command");
     yaml_set_path(lines, p, yaml_quote(g_ui.ext_cmd->value()), 0, lines.size(), 0);
   }
@@ -815,13 +971,13 @@ static bool save_settings() {
   size_t slash = dir.find_last_of("/\\");
   if (slash != string::npos) mkdirs(dir.substr(0, slash));
   if (!write_file_mode(g_cfg.config_path, join_lines(lines), 0600)) {
-    set_msg("не удалось записать config.yaml");
+    gui_log("не удалось записать config.yaml");
     return false;
   }
   char err[512] = "";
   if (config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                   g_config_file.empty() ? NULL : g_config_file.c_str(), err, sizeof(err)) != 0) {
-    set_msg(sfmt("конфиг сохранён, но не читается: %s", err));
+    gui_log(sfmt("конфиг сохранён, но не читается: %s", err));
     return false;
   }
   return true;
@@ -831,7 +987,7 @@ static bool save_settings() {
 
 static void cb_save(Fl_Widget *, void *) {
   if (!save_settings()) return;
-  set_msg("сохранено");
+  gui_log("конфигурация сохранена");
 }
 
 static void cb_save_restart(Fl_Widget *, void *) {
@@ -840,9 +996,9 @@ static void cb_save_restart(Fl_Widget *, void *) {
   string ans, err;
   string body = "{\"id\":1,\"method\":\"restart\",\"params\":{}}";
   if (ctl_request("POST", "/rpc", body, &st, ans, err) && st == 200) {
-    set_msg("сохранено, перезапуск запрошен");
+    gui_log("конфигурация сохранена, перезапуск запрошен");
   } else {
-    set_msg("сохранено; демон не ответил на restart");
+    gui_log("конфигурация сохранена, но демон не ответил на restart");
   }
 }
 
@@ -854,7 +1010,7 @@ static void cb_reload(Fl_Widget *, void *) {
     return;
   }
   fill_settings();
-  set_msg("перечитано");
+  gui_log("конфигурация перечитана");
 }
 
 static void cb_refresh(Fl_Widget *, void *) { refresh_status_label(); }
@@ -888,12 +1044,6 @@ static void cb_browse_arena(Fl_Widget *, void *) {
   while (fc->shown()) Fl::wait();
   if (fc->value()) g_ui.arena_file->value(fc->value());
   delete fc;
-}
-
-static void cb_builtin_toggle(Fl_Widget *, void *) {
-  bool on = g_ui.builtin->value() != 0;
-  if (on) { g_ui.ext_cmd->deactivate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->deactivate(); }
-  else { g_ui.ext_cmd->activate(); if (g_ui.ext_test_btn) g_ui.ext_test_btn->activate(); }
 }
 
 static void cb_token(Fl_Widget *, void *) {
@@ -969,14 +1119,35 @@ static void cb_change_id(Fl_Widget *, void *) {
 
 static void cb_autostart(Fl_Widget *, void *) {
   bool want = g_ui.autostart->value() != 0;
+  int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
   string err;
-  if (!autostart_apply(want, err)) {
-    set_msg("автозапуск: " + err);
-    update_autostart_label();
-    return;
+  bool ok = true;
+  if (want) {
+    for (int i = 0; i < autostart_count(); i++) {
+      if (i == sel) continue;
+      if (autostart_kind_enabled(i)) {
+        string ignored;
+        autostart_kind_apply(i, false, ignored);
+      }
+    }
+    if (!autostart_kind_enabled(sel)) ok = autostart_kind_apply(sel, true, err);
+  } else {
+    for (int i = 0; i < autostart_count(); i++) {
+      if (autostart_kind_enabled(i)) {
+        string e;
+        if (!autostart_kind_apply(i, false, e)) { ok = false; err = e; }
+      }
+    }
   }
-  update_autostart_label();
-  set_msg(want ? "автозапуск включён" : "автозапуск выключен");
+  if (!ok) gui_log("автозапуск: " + err);
+  else gui_log(want ? string("автозапуск включён: ") + autostart_label(sel)
+                    : string("автозапуск выключен"));
+  update_autostart_label(false);
+}
+
+static void cb_autostart_kind(Fl_Widget *, void *) {
+  if (g_ui.autostart && g_ui.autostart->value()) cb_autostart(NULL, NULL);
+  else update_autostart_label(false);
 }
 
 /* Split like the daemon's split_args (quotes respected, no shell). */
@@ -1068,8 +1239,24 @@ static void cb_test_external(Fl_Widget *, void *) {
 static void cb_demo_approve(Fl_Widget *, void *) {
   int ttl = atoi(g_ui.ttl->value());
   if (ttl <= 0) ttl = 30;
+  gui_log("открываю встроенный диалог (проверка)");
   int d = run_approve_dialog(kSampleApprovePayload, ttl);
-  set_msg(d == 0 ? "пример: разрешено" : "пример: отклонено/таймаут");
+  gui_log(d == 0 ? "проверка: разрешено" : "проверка: отклонено/таймаут");
+}
+
+static void cb_test_dialog(Fl_Widget *, void *) {
+  int mode = g_ui.approval_mode ? g_ui.approval_mode->value() : 0;
+  if (mode == 0) cb_demo_approve(NULL, NULL);
+  else if (mode == 1) cb_test_external(NULL, NULL);
+  else gui_log("диалог подтверждения отключён — проверять нечего");
+}
+
+static void cb_approval_mode(Fl_Widget *, void *) {
+  update_approval_visibility();
+}
+
+static void cb_exit(Fl_Widget *, void *) {
+  if (g_ui.win) g_ui.win->hide();
 }
 
 static void status_timer(void *) {
@@ -1082,7 +1269,7 @@ static void cb_new_token_dummy(Fl_Widget *, void *) {}
 static Fl_Button *g_token_btn = NULL;
 
 static void build_ui() {
-  int W = 860, H = 590;
+  int W = 900, H = 660;
   Fl_Window *win = new Fl_Window(W, H, "c-dshnc — настройки");
   g_ui.win = win;
 
@@ -1091,114 +1278,171 @@ static void build_ui() {
   Fl_Button *top_refresh = new Fl_Button(W - 95, 8, 85, 26, "Обновить");
   top_refresh->callback(cb_refresh);
 
-  Fl_Tabs *tabs = new Fl_Tabs(10, 40, W - 20, 476);
+  Fl_Tabs *tabs = new Fl_Tabs(10, 40, W - 20, 474);
 
-  /* ── settings ── */
-  Fl_Group *ts = new Fl_Group(10, 64, W - 20, 452, "Настройки");
+  /* Right-aligned labels sit right next to their fields. */
   auto label = [](int x, int y, int w, const char *t) {
     Fl_Box *b = new Fl_Box(x, y, w, 26, t);
-    b->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+    b->align(FL_ALIGN_RIGHT | FL_ALIGN_INSIDE);
     return b;
   };
-  int y = 74;
-  label(20, y, 115, "имя");
-  g_ui.name = new Fl_Input(140, y, 220, 26);
-  label(375, y, 60, "workdir");
-  g_ui.workdir = new Fl_Input(440, y, 245, 26);
-  Fl_Button *bw = new Fl_Button(690, y, 30, 26, "…");
-  bw->callback(cb_browse_workdir);
-  y += 32;
-  label(20, y, 115, "сервер");
-  g_ui.server = new Fl_Output(140, y, 220, 26);
-  Fl_Button *tb = new Fl_Button(370, y, 150, 26, "Заменить токен…");
+  const int LX = 10, LW = 270, FX = 285;
+  int y;
+
+  /* ── Идентификация ── */
+  Fl_Group *t_id = new Fl_Group(10, 64, W - 20, 450, "Идентификация");
+  y = 78;
+  label(LX, y, LW, "имя");
+  g_ui.name = new Fl_Input(FX, y, 330, 26);
+  y += 34;
+  label(LX, y, LW, "сервер");
+  g_ui.server = new Fl_Output(FX, y, 330, 26);
+  Fl_Button *tb = new Fl_Button(FX + 340, y, 150, 26, "Заменить токен…");
   tb->callback(cb_token);
-  y += 32;
-  label(20, y, 115, "id");
-  g_ui.id = new Fl_Output(140, y, 220, 26);
-  Fl_Button *ib = new Fl_Button(370, y, 150, 26, "Сменить ID…");
+  y += 34;
+  label(LX, y, LW, "id");
+  g_ui.id = new Fl_Output(FX, y, 330, 26);
+  Fl_Button *ib = new Fl_Button(FX + 340, y, 150, 26, "Сменить ID…");
   ib->callback(cb_change_id);
-  y += 32;
-  label(20, y, 115, "max / base");
-  g_ui.maxc = new Fl_Choice(140, y, 100, 26);
-  for (const char *m : { "ro", "rw", "full" }) g_ui.maxc->add(m);
-  g_ui.basec = new Fl_Choice(250, y, 100, 26);
-  for (const char *m : { "ro", "rw", "full" }) g_ui.basec->add(m);
-  y += 32;
-  label(20, y, 115, "approver");
-  g_ui.approver = new Fl_Choice(140, y, 150, 26);
-  for (const char *m : { "none", "local", "server", "dsh-node" }) g_ui.approver->add(m);
-  label(305, y, 65, "node id");
-  g_ui.approver_node = new Fl_Input(370, y, 70, 26);
-  y += 36;
-  label(20, y, 130, "roots (drag&drop)");
-  g_ui.roots = new RootsBrowser(155, y, 410, 92);
-  Fl_Button *ra = new Fl_Button(575, y, 115, 28, "Добавить…");
+  y += 34;
+  label(LX, y, LW, "алиасы");
+  g_ui.aliases = new Fl_Input(FX, y, 330, 26);
+  g_ui.aliases->value("пока не поддерживается");
+  g_ui.aliases->deactivate();
+  t_id->end();
+
+  /* ── Доступы ── */
+  Fl_Group *t_acc = new Fl_Group(10, 64, W - 20, 450, "Доступы");
+  y = 78;
+  label(LX, y, LW, "Обычный режим работы");
+  g_ui.basec = new Fl_Choice(FX, y, 200, 26);
+  for (const char *m : kModeLabels) g_ui.basec->add(m);
+  y += 34;
+  label(LX, y, LW, "Возможно повышать до");
+  g_ui.maxc = new Fl_Choice(FX, y, 200, 26);
+  for (const char *m : kModeLabels) g_ui.maxc->add(m);
+  y += 34;
+  label(LX, y, LW, "Диалог повышения уровня доступа");
+  g_ui.approver = new Fl_Choice(FX, y, 220, 26);
+  for (const char *m : kApproverLabels) g_ui.approver->add(m);
+  y += 34;
+  label(LX, y, LW, "Узел для диалога (id)");
+  g_ui.approver_node = new Fl_Input(FX, y, 100, 26);
+  (new Fl_Box(FX, y + 46, 590, 70,
+              "«Обычный режим работы» — в каком режиме команды запускаются по умолчанию.\n"
+              "«Возможно повышать до» — потолок, выше которого разрешения не выдаются.\n"
+              "«Диалог повышения» — где спрашивать человека: на этом узле, через DSH или на другом узле."))
+      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  t_acc->end();
+
+  /* ── Рабочие каталоги ── */
+  Fl_Group *t_dirs = new Fl_Group(10, 64, W - 20, 450, "Рабочие каталоги");
+  y = 78;
+  label(LX, y, LW, "Рабочий каталог");
+  g_ui.workdir = new Fl_Input(FX, y, 440, 26);
+  Fl_Button *bw = new Fl_Button(FX + 450, y, 30, 26, "…");
+  bw->callback(cb_browse_workdir);
+  y += 38;
+  label(LX, y, LW, "Доступные каталоги");
+  g_ui.roots = new RootsBrowser(FX, y, 440, 180);
+  Fl_Button *ra = new Fl_Button(FX + 450, y, 115, 28, "Добавить…");
   ra->callback(cb_add_root);
-  Fl_Button *rr = new Fl_Button(575, y + 34, 115, 28, "Удалить");
+  Fl_Button *rr = new Fl_Button(FX + 450, y + 34, 115, 28, "Удалить");
   rr->callback(cb_remove_root);
-  y += 104;
-  label(20, y, 115, "arenaBytes");
-  g_ui.arena_bytes = new Fl_Input(140, y, 100, 26);
-  label(250, y, 70, "arenaFile");
-  g_ui.arena_file = new Fl_Input(325, y, 245, 26);
-  Fl_Button *af = new Fl_Button(575, y, 30, 26, "…");
-  af->callback(cb_browse_arena);
-  y += 32;
-  label(20, y, 140, "maxConcurrent");
-  g_ui.max_conc = new Fl_Input(165, y, 55, 26);
-  label(235, y, 95, "pingInterval");
-  g_ui.ping = new Fl_Input(335, y, 55, 26);
-  label(405, y, 115, "maxPingFactor");
-  g_ui.ping_factor = new Fl_Input(525, y, 55, 26);
-  y += 32;
-  label(20, y, 150, "SIGINT/SIGTERM");
-  g_ui.sig_int = new Fl_Input(175, y, 60, 26);
-  g_ui.sig_term = new Fl_Input(240, y, 60, 26);
-  label(315, y, 150, "секунды на drain");
-  ts->end();
+  (new Fl_Box(FX, y + 192, 590, 44,
+              "Каталоги можно перетаскивать мышью в список; в rw-режиме запись разрешена\n"
+              "в эти каталоги и в рабочий каталог."))
+      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  t_dirs->end();
 
-  /* ── autostart ── */
-  Fl_Group *ta = new Fl_Group(10, 64, W - 20, 452, "Автозапуск");
-  g_ui.autostart = new Fl_Check_Button(30, 90, 360, 28, "Запускать c-dshnc при входе в систему");
+  /* ── Автозапуск ── */
+  Fl_Group *t_auto = new Fl_Group(10, 64, W - 20, 450, "Автозапуск");
+  y = 78;
+  g_ui.autostart = new Fl_Check_Button(FX, y, 380, 28, "Запускать c-dshnc при входе в систему");
   g_ui.autostart->callback(cb_autostart);
-  g_ui.autostart_info = new Fl_Output(30, 130, W - 80, 28);
-  (new Fl_Box(30, 175, W - 80, 80,
-             "Linux: systemd --user юнит (~/.config/systemd/user/)\n"
-             "macOS: LaunchAgent (~/Library/LaunchAgents/)\n"
-             "Windows: ключ HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\n\n"
-             "Кнопка сразу включает или выключает автозапуск; текущий процесс не перезапускается."))
+  y += 36;
+  label(LX, y, LW, "Способ");
+  g_ui.autostart_kind = new Fl_Choice(FX, y, 340, 26);
+  for (int i = 0; i < autostart_count(); i++) g_ui.autostart_kind->add(autostart_label(i));
+  g_ui.autostart_kind->callback(cb_autostart_kind);
+  y += 34;
+  label(LX, y, LW, "Сейчас");
+  g_ui.autostart_info = new Fl_Output(FX, y, 560, 26);
+  (new Fl_Box(FX, y + 46, 600, 90,
+              "Linux: systemd --user (~/.config/systemd/user), systemd system (/etc/systemd/system)\n"
+              "       или XDG autostart (~/.config/autostart/c-dshnc.desktop, GNOME/KDE).\n"
+              "macOS: LaunchAgent (~/Library/LaunchAgents). Windows: HKCU Run.\n"
+              "Переключатель применяется сразу; способ можно менять, не выключая галочку."))
       ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
-  ta->end();
+  t_auto->end();
 
-  /* ── approve ── */
-  Fl_Group *tp = new Fl_Group(10, 64, W - 20, 452, "Approve");
-  g_ui.builtin = new Fl_Check_Button(30, 92, 370, 28, "Спрашивать локально встроенным диалогом");
-  g_ui.builtin->callback(cb_builtin_toggle);
-  Fl_Button *demo = new Fl_Button(410, 92, 150, 28, "Проверить диалог");
-  demo->callback(cb_demo_approve);
-  (new Fl_Box(30, 136, 170, 26, "внешняя команда"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.ext_cmd = new Fl_Input(210, 136, 470, 26);
-  g_ui.ext_test_btn = new Fl_Button(690, 136, 110, 26, "Проверить");
-  g_ui.ext_test_btn->callback(cb_test_external);
-  (new Fl_Box(30, 172, 170, 26, "TTL вопроса, сек"))->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
-  g_ui.ttl = new Fl_Input(210, 172, 100, 26);
-  (new Fl_Box(30, 222, W - 80, 100,
-             "Если включён встроенный диалог, демон запускает c-dshnc gui --approve\n"
-             "на каждый запрос локального апрува (ask.local.tool.command: builtin).\n"
-             "Возврат: 0 — разрешено, 1 — отказ/таймаут.\n"
-             "Кнопка «Проверить» рядом с внешней командой запускает её с примером запроса."))
+  /* ── Диалог подтверждения ── */
+  Fl_Group *t_appr = new Fl_Group(10, 64, W - 20, 450, "Диалог подтверждения");
+  y = 78;
+  label(LX, y, LW, "Режим");
+  g_ui.approval_mode = new Fl_Choice(FX, y, 330, 26);
+  g_ui.approval_mode->add("встроенный (по умолчанию)");
+  g_ui.approval_mode->add("внешняя команда");
+  g_ui.approval_mode->add("нет (не спрашивать)");
+  g_ui.approval_mode->callback(cb_approval_mode);
+  y += 36;
+  g_ui.ext_lbl = label(LX, y, LW, "Внешняя команда");
+  g_ui.ext_cmd = new Fl_Input(FX, y, 520, 26);
+  y += 34;
+  label(LX, y, LW, "TTL вопроса, сек");
+  g_ui.ttl = new Fl_Input(FX, y, 100, 26);
+  y += 40;
+  Fl_Button *demo = new Fl_Button(FX, y, 180, 30, "Проверить диалог");
+  demo->callback(cb_test_dialog);
+  (new Fl_Box(FX, y + 46, 590, 90,
+              "Встроенный диалог: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
+              "Внешняя команда запускается с примером запроса (как в демоне); поле показывается только для неё.\n"
+              "Возврат: 0 — разрешено, 1 — отказ/таймаут. «Проверить диалог» работает для выбранного режима."))
       ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
-  tp->end();
+  t_appr->end();
+
+  /* ── Прочее ── */
+  Fl_Group *t_misc = new Fl_Group(10, 64, W - 20, 450, "Прочее");
+  y = 78;
+  label(LX, y, LW, "Размер арены, байт");
+  g_ui.arena_bytes = new Fl_Input(FX, y, 120, 26);
+  y += 34;
+  label(LX, y, LW, "Файл арены (arenaFile)");
+  g_ui.arena_file = new Fl_Input(FX, y, 440, 26);
+  Fl_Button *af = new Fl_Button(FX + 450, y, 30, 26, "…");
+  af->callback(cb_browse_arena);
+  y += 34;
+  label(LX, y, LW, "Команд одновременно");
+  g_ui.max_conc = new Fl_Input(FX, y, 80, 26);
+  y += 34;
+  label(LX, y, LW, "Интервал ping, сек");
+  g_ui.ping = new Fl_Input(FX, y, 80, 26);
+  y += 34;
+  label(LX, y, LW, "Растяжение ping, раз");
+  g_ui.ping_factor = new Fl_Input(FX, y, 80, 26);
+  y += 34;
+  label(LX, y, LW, "SIGINT / SIGTERM, сек");
+  g_ui.sig_int = new Fl_Input(FX, y, 70, 26);
+  g_ui.sig_term = new Fl_Input(FX + 78, y, 70, 26);
+  t_misc->end();
 
   tabs->end();
 
-  g_ui.msg = new Fl_Output(10, 526, 330, 26);
-  Fl_Button *save = new Fl_Button(350, 526, 100, 26, "Сохранить");
+  /* ── the GUI log: four lines, outside all tabs ── */
+  g_ui.log_buf = new Fl_Text_Buffer();
+  g_ui.log_view = new Fl_Text_Display(10, 522, W - 20, 84);
+  g_ui.log_view->box(FL_DOWN_BOX);
+  g_ui.log_view->buffer(g_ui.log_buf);
+  g_ui.log_view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
+
+  Fl_Button *save = new Fl_Button(10, 618, 110, 30, "Сохранить");
   save->callback(cb_save);
-  Fl_Button *sr = new Fl_Button(455, 526, 215, 26, "Сохранить и перезапустить");
-  sr->callback(cb_save_restart);
-  Fl_Button *rl = new Fl_Button(675, 526, 110, 26, "Перечитать");
+  g_ui.save_restart = new Fl_Button(125, 618, 220, 30, "Сохранить и перезапустить");
+  g_ui.save_restart->callback(cb_save_restart);
+  Fl_Button *rl = new Fl_Button(350, 618, 110, 30, "Перечитать");
   rl->callback(cb_reload);
+  g_ui.exit_btn = new Fl_Button(W - 120, 618, 110, 30, "Выход");
+  g_ui.exit_btn->callback(cb_exit);
 
   win->end();
   win->show();
@@ -1241,6 +1485,7 @@ int main(int argc, char **argv) {
   }
   build_ui();
   fill_settings();
+  gui_log("c-dshnc-gui " CDSHNC_VERSION " запущен");
   refresh_status_label();
   Fl::add_timeout(2.0, status_timer, NULL);
   int rc = Fl::run();
