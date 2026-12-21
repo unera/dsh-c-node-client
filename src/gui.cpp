@@ -975,6 +975,40 @@ static bool approvals_add(const string &raw) {
   return approvals_write(list);
 }
 
+static bool turn_number_parse(const string &raw, long long &out) {
+  string t = trim_copy(raw);
+  if (t.empty()) return false;
+  errno = 0;
+  char *end = NULL;
+  long long v = strtoll(t.c_str(), &end, 10);
+  if (errno != 0 || !end || *end != '\0') return false;
+  out = v;
+  return true;
+}
+
+/* Lazy garbage collector: at the start of a dialog we know the current turn
+   number, so turn grants of this session that are older than it can go. */
+static void approvals_prune_turns(const string &session, const string &current_turn) {
+  if (session.empty() || current_turn.empty()) return;
+  long long cur = 0;
+  if (!turn_number_parse(current_turn, cur)) return;
+  vector<string> list = approvals_load();
+  vector<string> keep;
+  bool changed = false;
+  string prefix = session + "#";
+  for (const string &e : list) {
+    if (e.compare(0, prefix.size(), prefix) == 0) {
+      long long v = 0;
+      if (turn_number_parse(e.substr(prefix.size()), v) && v < cur) {
+        changed = true;
+        continue;
+      }
+    }
+    keep.push_back(e);
+  }
+  if (changed) approvals_write(keep);
+}
+
 /* ── approval dialog ─────────────────────────────────────────────────── */
 
 struct ApproveCtx {
@@ -1094,6 +1128,8 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
       hidden_turn.find('\r') == string::npos) {
     turn_key = session_key + "#" + trim_copy(hidden_turn);
   }
+  // Drop older turn grants of this session before looking anything up.
+  if (!session_key.empty()) approvals_prune_turns(session_key, trim_copy(hidden_turn));
   // A remembered grant answers allow at once, without opening the dialog.
   if (!session_key.empty() && approvals_has(session_key)) return 0;
   if (!turn_key.empty() && approvals_has(turn_key)) return 0;
