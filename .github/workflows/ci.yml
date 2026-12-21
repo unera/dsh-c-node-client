@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: deps
-        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libyaml-dev libcurl4-openssl-dev libssl-dev zlib1g-dev libfltk1.3-dev
+        run: sudo apt-get update && sudo apt-get install -y libuv1-dev libyaml-dev libcurl4-openssl-dev libssl-dev zlib1g-dev libfltk1.3-dev libfontconfig1-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 22

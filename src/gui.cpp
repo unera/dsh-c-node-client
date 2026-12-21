@@ -68,7 +68,7 @@ extern "C" {
 #include <mach-o/dyld.h>
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) && defined(CDSHNC_HAVE_FONTCONFIG)
 #include <fontconfig/fontconfig.h>
 #endif
 
@@ -120,6 +120,7 @@ static void apply_ui_font() {
   }
 #elif defined(__linux__)
   if (g_lang != 2) return;
+#ifdef CDSHNC_HAVE_FONTCONFIG
   if (!FcInit()) return;
   FcPattern *pat = FcPatternCreate();
   FcCharSet *charset = FcCharSetCreate();
@@ -149,6 +150,14 @@ static void apply_ui_font() {
   if (match) FcPatternDestroy(match);
   FcPatternDestroy(pat);
   FcCharSetDestroy(charset);
+#else
+  static const int fonts[] = {
+    FL_HELVETICA, FL_HELVETICA_BOLD, FL_HELVETICA_ITALIC, FL_HELVETICA_BOLD_ITALIC,
+    FL_COURIER, FL_COURIER_BOLD, FL_COURIER_ITALIC, FL_COURIER_BOLD_ITALIC,
+    FL_TIMES, FL_TIMES_BOLD, FL_TIMES_ITALIC, FL_TIMES_BOLD_ITALIC,
+  };
+  for (int f : fonts) Fl::set_font((Fl_Font)f, "Noto Sans CJK SC");
+#endif
 #elif defined(__APPLE__)
   if (g_lang == 2) {
     Fl::set_font(FL_HELVETICA, "PingFang SC");
