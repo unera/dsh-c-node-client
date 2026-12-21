@@ -5,7 +5,6 @@
 #include <string.h>
 
 #ifdef _WIN32
-#include <uv.h>
 #include <windows.h>
 #else
 #include <unistd.h>
