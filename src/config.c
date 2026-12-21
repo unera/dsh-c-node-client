@@ -198,6 +198,8 @@ static void read_credentials(config_t *cfg, char *err, size_t errsz) {
   }
   const yaml_node_t *root = yaml_document_get_root_node(&doc);
   if (root && root->type == YAML_MAPPING_NODE) {
+    const char *nonce = scalar_of(map_get(&doc, root, "client_nonce"));
+    if (nonce && *nonce) copy_str(cfg->client_nonce, sizeof(cfg->client_nonce), nonce);
     /* the new shape: a list under `servers`, each {url, token} */
     const yaml_node_t *servers = map_get(&doc, root, "servers");
     if (servers && servers->type == YAML_SEQUENCE_NODE) {

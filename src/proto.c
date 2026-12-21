@@ -23,6 +23,7 @@ extern char **environ;
 #include "backing.h"
 #include "http.h"
 #include "rpc.h"
+#include "connect.h"
 
 #define MAX_OUTPUT (48 * 1024)
 #ifndef PLATFORM_NAME
@@ -121,6 +122,7 @@ typedef struct slot {
   char pipe_stderr[4096];
   size_t pipe_stderr_len;
   int pipe_timed_out;
+  int pipe_sandbox_unavailable;
   int pipe_xfer_done;
   long pipe_xfer_status;
   int pipe_xfer_failed;
@@ -179,6 +181,9 @@ struct proto {
   int announced;
   int announcing;
   int fetching;
+  int enrolling;
+  int enroll_posted;
+  int enroll_attempts;
   curlu_ws_t *ws;
   int ws_closing;
   int wake_pending;
@@ -232,6 +237,7 @@ static void schedule_ping(proto_t *p);
 static void note_seen(proto_t *p);
 static void reset_generation(proto_t *p, const char *why);
 static void stale_instance_exit(proto_t *p, const char *where);
+static void handle_token_rejected(proto_t *p, const char *where);
 static void on_ping_timer(uv_timer_t *timer);
 static void result_done(curlu_req_t *req, long status, const char *body, size_t len,
                         const char *error, void *ud);
@@ -245,6 +251,7 @@ static void on_slot_status_data(uv_stream_t *stream, ssize_t nread, const uv_buf
 static void slot_kill(slot_t *s, int sig);
 static int canonical_path(const char *input, char *out, size_t sz);
 static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, int allow_root);
+static int collect_write_roots(proto_t *p, char roots[][1024], int max, int *count);
 
 static uint64_t now_ms(proto_t *p) {
   return uv_now(p->loop);
@@ -446,6 +453,14 @@ static void announce_apis_json(jbuf_t *b) {
     "{\"method\":\"mkdir\",\"description\":\"create a directory\","
     "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
     "\"name\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"copyFromDevice\",\"description\":\"upload a file from the node to the host\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
+    "\"required\":[\"path\"],\"additionalProperties\":false}},"
+    "{\"method\":\"copyToDevice\",\"description\":\"download a file from the host to the node\","
+    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
     "\"required\":[\"path\"],\"additionalProperties\":false}}]},"
     "{\"name\":\"job\",\"version\":\"");
   jb_puts(b, ver);
@@ -462,18 +477,7 @@ static void announce_apis_json(jbuf_t *b) {
     "\"signal\":{\"type\":\"string\",\"enum\":[\"SIGTERM\",\"SIGKILL\"]}},"
     "\"required\":[\"id\"],\"additionalProperties\":false}},"
     "{\"method\":\"list\",\"description\":\"list jobs\","
-    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]},"
-    "{\"name\":\"files-transfer\",\"version\":\"");
-  jb_puts(b, ver);
-  jb_puts(b, "\",\"description\":\"file transfer between the node and the host in one request\",\"methods\":["
-    "{\"method\":\"copyFromDevice\",\"description\":\"upload a file from the node to the host\","
-    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
-    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
-    "\"required\":[\"path\"],\"additionalProperties\":false}},"
-    "{\"method\":\"copyToDevice\",\"description\":\"download a file from the host to the node\","
-    "\"args\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
-    "\"hostPath\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\"}},"
-    "\"required\":[\"path\"],\"additionalProperties\":false}}]}]");
+    "\"args\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}]}]");
 }
 
 static void announce_apply_rules_json(jbuf_t *b) {
@@ -481,6 +485,19 @@ static void announce_apply_rules_json(jbuf_t *b) {
     "[{\"api\":\"session\",\"method\":\"chdir\",\"rule\":\"flushAround\"},"
     "{\"api\":\"session\",\"method\":\"ping\",\"rule\":\"timing\","
     "\"rulesOpts\":{\"retNames\":{\"durationMs\":\"durationMs\",\"clockSkewMs\":\"clockSkewMs\"}}}]");
+}
+
+/* The server knows a higher client_epoch than we do (another instance, or a store we
+   lost). The 409 body carries it, so we adopt the number and let the next announce
+   send known+1 instead of giving up. Returns 1 when the message carried the value. */
+static int adopt_server_client_epoch(proto_t *p, const jval_t *root) {
+  const jval_t *ce = root ? json_obj_get(root, "client_epoch") : NULL;
+  if (!ce || ce->type != J_NUM || ce->num < 0) return 0;
+  long known = (long)ce->num;
+  log_info("client_epoch: server knows %ld (ours %ld) — adopting", known, p->app->client_epoch);
+  p->app->client_epoch = known;
+  state_save(p);
+  return 1;
 }
 
 static void on_announce_response(curlu_req_t *req, long status, const char *body, size_t len,
@@ -562,6 +579,10 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
       return;
     }
     if (code && strcmp(code, "client-epoch-stale") == 0) {
+      if (adopt_server_client_epoch(p, root)) {
+        schedule_retry(p, 0);
+        return;
+      }
       stale_instance_exit(p, "announce");
       return;
     }
@@ -574,10 +595,9 @@ static void on_announce_response(curlu_req_t *req, long status, const char *body
               message ? ": " : "", message ? message : "");
   }
   if (status == 401) {
-    log_error("announce: token rejected (401)");
     p->announced = 0;
     p->app->announced = 0;
-    schedule_retry(p, 30000);
+    handle_token_rejected(p, "announce");
     return;
   }
   log_warn("announce: unexpected HTTP %ld %s%s%s", status, code ? code : "(no code)",
@@ -649,6 +669,237 @@ static void stale_instance_exit(proto_t *p, const char *where) {
   p->suppressed = 1;
   p->draining = 1;
   uv_stop(p->loop);
+}
+
+/* ── enrollment: a daemon without a token registers itself and waits for a
+   human to approve the request in the admin panel (same story as the JS
+   client: the request is re-posted periodically, the token appears by itself
+   after approval) ───────────────────────────────────────────────────── */
+
+static void enroll_ensure_nonce(proto_t *p) {
+  config_t *cfg = &p->app->cfg;
+  if (cfg->client_nonce[0]) return;
+  char nonce[130];
+  connect_random_hex(nonce, 24);
+  char err[512] = "";
+  if (connect_credentials_save(cfg->credentials_path, cfg->server,
+                               cfg->token[0] ? cfg->token : NULL, nonce, err, sizeof(err)) != 0) {
+    log_warn("enroll: cannot save client_nonce: %s", err);
+    return;
+  }
+  snprintf(cfg->client_nonce, sizeof(cfg->client_nonce), "%s", nonce);
+}
+
+static void on_enroll_post(curlu_req_t *req, long status, const char *body, size_t len,
+                           const char *error, void *ud) {
+  proto_t *p = ud;
+  (void)req;
+  p->enrolling = 0;
+  if (p->stopped) return;
+  if (error) {
+    log_warn("enroll: %s", error);
+    schedule_retry(p, 5000);
+    return;
+  }
+  arena_reset(&p->scratch);
+  char *text = arena_alloc(&p->scratch, len + 1);
+  jval_t *root = NULL;
+  if (text) {
+    memcpy(text, body, len);
+    text[len] = '\0';
+    const char *perr = NULL;
+    root = json_parse(&p->scratch, text, &perr);
+  }
+  if (status == 202 && root) {
+    const char *st = json_str(json_obj_get(root, "status"), "pending");
+    if (strcmp(st, "rejected") == 0) {
+      log_error("enroll: request rejected in the admin panel; will try again later");
+      p->enroll_posted = 0;
+      schedule_retry(p, 30000);
+      return;
+    }
+    if (!p->enroll_posted) {
+      log_info("enroll: requested at %s (uuid=%s); waiting for approval in the admin panel",
+               p->app->cfg.server, p->app->cfg.id);
+    }
+    p->enroll_posted = 1;
+    p->enroll_attempts = 0;
+    schedule_retry(p, 2000);
+    return;
+  }
+  const char *msg = root ? json_str(json_obj_get(root, "message"), NULL) : NULL;
+  log_warn("enroll: request HTTP %ld%s%s", status, msg ? ": " : "", msg ? msg : "");
+  schedule_retry(p, status == 429 ? 30000 : 5000);
+}
+
+static void on_enroll_poll(curlu_req_t *req, long status, const char *body, size_t len,
+                           const char *error, void *ud) {
+  proto_t *p = ud;
+  (void)req;
+  p->enrolling = 0;
+  if (p->stopped) return;
+  if (error) {
+    log_warn("enroll: %s", error);
+    schedule_retry(p, 5000);
+    return;
+  }
+  arena_reset(&p->scratch);
+  char *text = arena_alloc(&p->scratch, len + 1);
+  jval_t *root = NULL;
+  if (text) {
+    memcpy(text, body, len);
+    text[len] = '\0';
+    const char *perr = NULL;
+    root = json_parse(&p->scratch, text, &perr);
+  }
+  if (status == 200 && root) {
+    const char *token = json_str(json_obj_get(root, "token"), NULL);
+    if (token && *token) {
+      char err[512] = "";
+      if (connect_credentials_save(p->app->cfg.credentials_path, p->app->cfg.server, token,
+                                   p->app->cfg.client_nonce[0] ? p->app->cfg.client_nonce : NULL,
+                                   err, sizeof(err)) != 0) {
+        log_warn("enroll: cannot save the token: %s", err);
+        schedule_retry(p, 10000);
+        return;
+      }
+      snprintf(p->app->cfg.token, sizeof(p->app->cfg.token), "%s", token);
+      p->enroll_posted = 0;
+      p->enroll_attempts = 0;
+      long node = json_num(json_obj_get(root, "node"), 0);
+      const char *alias = json_str(json_obj_get(root, "alias"),
+                                   json_str(json_obj_get(root, "name"), "?"));
+      log_info("enroll: approved: node=%ld alias=%s server=%s", node, alias, p->app->cfg.server);
+      p->announced = 0;
+      p->app->announced = 0;
+      schedule_retry(p, 0);
+      return;
+    }
+  }
+  if (status == 202) {
+    p->enroll_attempts++;
+    if (p->enroll_attempts >= 30) {
+      p->enroll_posted = 0;
+      p->enroll_attempts = 0;
+    }
+    schedule_retry(p, 2000);
+    return;
+  }
+  if (status == 403 || status == 409) {
+    const char *st = root ? json_str(json_obj_get(root, "status"), NULL) : NULL;
+    const char *msg = root ? json_str(json_obj_get(root, "message"), NULL) : NULL;
+    log_error("enroll: refused (HTTP %ld%s%s%s%s)", status, st ? " " : "", st ? st : "",
+              msg ? ": " : "", msg ? msg : "");
+    if (status == 403 && st && strcmp(st, "rejected") == 0) {
+      p->enroll_posted = 0;
+      schedule_retry(p, 30000);
+    } else if ((status == 403 && st && strcmp(st, "handed") == 0) || status == 409) {
+      schedule_retry(p, 60000);
+    } else if (status == 403) {
+      /* nonce mismatch or another refusal: re-post to refresh the request */
+      p->enroll_posted = 0;
+      schedule_retry(p, 5000);
+    } else {
+      schedule_retry(p, 60000);
+    }
+    return;
+  }
+  if (status == 404) {
+    p->enroll_posted = 0;
+    schedule_retry(p, 2000);
+    return;
+  }
+  log_warn("enroll: poll HTTP %ld", status);
+  schedule_retry(p, 5000);
+}
+
+static void enroll_step(proto_t *p) {
+  if (p->stopped || p->suppressed || p->enrolling) return;
+  config_t *cfg = &p->app->cfg;
+  if (cfg->token[0]) {
+    do_announce(p);
+    return;
+  }
+  if (!cfg->server[0]) {
+    log_warn("no server in the config: the remote loop stays idle");
+    return;
+  }
+  enroll_ensure_nonce(p);
+  if (!cfg->id[0]) {
+    char uuid[64];
+    connect_random_hex(uuid, 16);
+    char err[512] = "";
+    if (connect_config_set_key(cfg->config_path, "id", uuid, err, sizeof(err)) != 0) {
+      log_warn("enroll: cannot save a generated id: %s", err);
+      schedule_retry(p, 10000);
+      return;
+    }
+    snprintf(cfg->id, sizeof(cfg->id), "%s", uuid);
+  }
+  p->enrolling = 1;
+  if (!p->enroll_posted) {
+    arena_reset(&p->req_arena);
+    jbuf_t b;
+    jb_init_arena(&b, &p->req_arena, 1024);
+    jb_puts(&b, "{\"uuid\":");
+    jb_json_str(&b, cfg->id);
+    jb_puts(&b, ",\"nonce\":");
+    jb_json_str(&b, cfg->client_nonce);
+    if (cfg->name[0]) {
+      jb_puts(&b, ",\"name\":");
+      jb_json_str(&b, cfg->name);
+    }
+    jb_puts(&b, ",\"clientVersion\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"c-dshnc\"}");
+    if (b.oom) {
+      p->enrolling = 0;
+      log_warn("enroll: request does not fit the arena");
+      schedule_retry(p, 10000);
+      return;
+    }
+    char url[1400];
+    url_join(url, sizeof(url), cfg->server, "/v1/enroll");
+    log_info("enroll: POST %s (uuid=%s)", url, cfg->id);
+    if (!curlu_http(p->net, "POST", url, NULL, "application/json", b.data, b.len,
+                    on_enroll_post, p)) {
+      p->enrolling = 0;
+      log_warn("enroll: cannot start the request");
+      schedule_retry(p, 5000);
+    }
+    return;
+  }
+  char path[700];
+  snprintf(path, sizeof(path), "/v1/enroll/%s?nonce=%s", cfg->id, cfg->client_nonce);
+  char url[1400];
+  url_join(url, sizeof(url), cfg->server, path);
+  if (!curlu_http(p->net, "GET", url, NULL, NULL, NULL, 0, on_enroll_poll, p)) {
+    p->enrolling = 0;
+    log_warn("enroll: cannot start the poll");
+    schedule_retry(p, 5000);
+  }
+}
+
+static void handle_token_rejected(proto_t *p, const char *where) {
+  config_t *cfg = &p->app->cfg;
+  log_error("%s: token rejected (401) — clearing it and starting enrollment", where);
+  cfg->token[0] = '\0';
+  char err[512] = "";
+  if (connect_credentials_save(cfg->credentials_path, cfg->server,
+                               NULL, cfg->client_nonce[0] ? cfg->client_nonce : NULL,
+                               err, sizeof(err)) != 0) {
+    log_warn("token: cannot update credentials: %s", err);
+  }
+  p->announced = 0;
+  p->app->announced = 0;
+  p->enrolling = 0;
+  p->enroll_posted = 0;
+  p->enroll_attempts = 0;
+  if (p->ws) {
+    curlu_ws_t *ws = p->ws;
+    p->ws = NULL;
+    p->ws_closing = 1;
+    curlu_ws_close(ws);
+  }
+  schedule_retry(p, 0);
 }
 
 /* ── WebSocket ───────────────────────────────────────────────────────── */
@@ -740,7 +991,8 @@ static void ws_on_close(void *ud, int code, const char *reason) {
     return;
   }
   if (code == 4001 && reason && strcmp(reason, "client-epoch") == 0) {
-    stale_instance_exit(p, "ws");
+    /* our counter is behind; the next announce gets a 409 with the known number */
+    reset_generation(p, "client-epoch");
     return;
   }
   if (code == 4001) {
@@ -795,6 +1047,10 @@ static void on_retry(uv_timer_t *timer) {
   proto_t *p = timer->data;
   p->retry_started = 0;
   if (p->stopped || p->suppressed) return;
+  if (!p->app->cfg.token[0]) {
+    enroll_step(p);
+    return;
+  }
   if (!p->announced) {
     do_announce(p);
     return;
@@ -1436,9 +1692,9 @@ static void slot_start_exec(slot_t *s, const char *command, const char *cwd, int
     slot_try_finish(s);
     return;
   }
-  char roots_pre[16][1024];
+  char roots_pre[17][1024];
   int rcount_pre = 0;
-  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_pre, 16, &rcount_pre, 0);
+  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_write_roots(p, roots_pre, 17, &rcount_pre);
   s->want_status = sandboxed;
   int cap = 16 + rcount_pre * 3 + 16;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
@@ -1837,6 +2093,29 @@ static int collect_roots(proto_t *p, char roots[][1024], int max, int *count, in
   return 0;
 }
 
+/* Writable roots for the rw sandbox: every configured root plus workdir, no duplicates,
+   and never a silent "/" when both are absent. */
+static int collect_write_roots(proto_t *p, char roots[][1024], int max, int *count) {
+  *count = 0;
+  config_t *cfg = &p->app->cfg;
+  for (int i = 0; i < cfg->root_count && *count < max; i++) {
+    char canon[1024];
+    if (canonical_path(cfg->roots[i], canon, sizeof(canon)) != 0) continue;
+    int dup = 0;
+    for (int k = 0; k < *count; k++) if (strcmp(roots[k], canon) == 0) dup = 1;
+    if (!dup) snprintf(roots[(*count)++], 1024, "%s", canon);
+  }
+  if (cfg->workdir[0] && *count < max) {
+    char canon[1024];
+    if (canonical_path(cfg->workdir, canon, sizeof(canon)) == 0) {
+      int dup = 0;
+      for (int k = 0; k < *count; k++) if (strcmp(roots[k], canon) == 0) dup = 1;
+      if (!dup) snprintf(roots[(*count)++], 1024, "%s", canon);
+    }
+  }
+  return 1;
+}
+
 static int path_inside(const char *path, const char *root) {
   size_t rl = strlen(root);
   if (rl == 1 && root[0] == '/') return 1;
@@ -1912,10 +2191,12 @@ static void sessions_load(proto_t *p) {
 }
 
 static int session_dir(proto_t *p, const char *session, int create, char *out, size_t sz,
-                       char *err, size_t errsz) {
+                       char *err, size_t errsz, const char **code) {
+  if (code) *code = "workdir_invalid";
   char safe[128];
   if (safe_session_name(session, safe, sizeof(safe)) != 0) {
     snprintf(err, errsz, "bad session id");
+    if (code) *code = "bad_session";
     return -1;
   }
   for (int i = 0; i < p->session_count; i++) {
@@ -1938,8 +2219,14 @@ static int session_dir(proto_t *p, const char *session, int create, char *out, s
     return -1;
   }
   snprintf(out, sz, "%s/%s", base, safe);
-  if (assert_allowed(p, out, 1, err, errsz) != 0) return -1;
-  if (create) port_mkdirs(out);
+  if (assert_allowed(p, out, 1, err, errsz) != 0) {
+    if (code) *code = "workdir_denied";
+    return -1;
+  }
+  if (create && port_mkdirs(out) != 0) {
+    snprintf(err, errsz, "%s", strerror(errno));
+    return -1;
+  }
   return 0;
 }
 
@@ -1949,10 +2236,11 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
   const char *session = json_str(json_obj_get(args, "session"), NULL);
   if (!session || !*session) session = json_str(json_obj_get(cmd, "session"), NULL);
   if (strcmp(method, "id") == 0) {
+    const char *idsess = json_str(json_obj_get(cmd, "session"), NULL);
     jbuf_t t;
     jb_init_arena(&t, &s->arena, 256);
     jb_puts(&t, "{\"session\":");
-    if (session && *session) jb_json_str(&t, session); else jb_puts(&t, "null");
+    if (idsess && *idsess) jb_json_str(&t, idsess); else jb_puts(&t, "null");
     jb_printf(&t, ",\"node\":%ld}", p->app->node_id);
     api_text(s, t.data ? t.data : "{}");
     return;
@@ -1960,7 +2248,7 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
   if (strcmp(method, "version") == 0) {
     jbuf_t t;
     jb_init_arena(&t, &s->arena, 256);
-    jb_puts(&t, "{\"version\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"" PLATFORM_NAME "\"}");
+    jb_puts(&t, "{\"version\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"" PLATFORM_NAME "\",\"node\":null}");
     api_text(s, t.data ? t.data : "{}");
     return;
   }
@@ -1978,8 +2266,9 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
       return;
     }
     char dir[PATH_MAX], err[512] = "";
-    if (session_dir(p, session, 1, dir, sizeof(dir), err, sizeof(err)) != 0) {
-      api_fail(s, "workdir_invalid", err);
+    const char *code = NULL;
+    if (session_dir(p, session, 1, dir, sizeof(dir), err, sizeof(err), &code) != 0) {
+      api_fail(s, code ? code : "workdir_invalid", err);
       return;
     }
     api_text_with_code(s, dir, "cwd", dir);
@@ -2036,6 +2325,10 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
     return;
   }
   if (strcmp(method, "mkdir") == 0) {
+    if (!session || !*session) {
+      api_fail(s, "bad_session", "no session id in the command metadata");
+      return;
+    }
     const char *path = json_str(json_obj_get(args, "path"), NULL);
     if (!path || !*path) {
       api_fail(s, "bad_args", "path is required");
@@ -2056,20 +2349,17 @@ static void handle_session(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "workdir_invalid", "exists and is not a directory");
       return;
     }
+    const char *mode = json_str(json_obj_get(args, "mode"), NULL);
     if (!existed) {
       if (port_mkdirs(target) != 0) {
         api_fail(s, "workdir_invalid", strerror(errno));
         return;
       }
+      if (mode && *mode) port_chmod(target, (unsigned)strtol(mode, NULL, 8) & 0777);
     }
-    const char *mode = json_str(json_obj_get(args, "mode"), NULL);
-    if (mode && *mode) port_chmod(target, (unsigned)strtol(mode, NULL, 8) & 0777);
-    jbuf_t t;
-    jb_init_arena(&t, &s->arena, strlen(target) + 64);
-    jb_puts(&t, "{\"dir\":");
-    jb_json_str(&t, target);
-    jb_printf(&t, ",\"created\":%s}", existed ? "false" : "true");
-    api_text_with_code(s, t.data ? t.data : "{}", "mkdir", target);
+    char text[PATH_MAX + 64];
+    snprintf(text, sizeof(text), "%s%s", target, existed ? " (already exists)" : " (created)");
+    api_text_with_code(s, text, "mkdir", target);
     return;
   }
   api_fail(s, "unknown_method", "session: unknown method");
@@ -2113,7 +2403,14 @@ static void file_mkdirs(const char *path) {
   port_mkdirs(dir);
 }
 
+static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd);
+
 static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
+  const char *m0 = json_str(json_obj_get(cmd, "method"), "");
+  if (strcmp(m0, "copyToDevice") == 0 || strcmp(m0, "copyFromDevice") == 0) {
+    handle_transfer(p, s, cmd);
+    return;
+  }
   const char *method = json_str(json_obj_get(cmd, "method"), "");
   const jval_t *args = json_obj_get(cmd, "args");
   const char *path = json_str(json_obj_get(args, "path"), NULL);
@@ -2428,7 +2725,10 @@ static void handle_files(proto_t *p, slot_t *s, const jval_t *cmd) {
         api_fail(s, "path_denied", err2);
         return;
       }
-      port_mkdirs(dir);
+      if (port_mkdirs(dir) != 0) {
+        api_fail(s, "internal", strerror(errno));
+        return;
+      }
       const char *mode = json_str(json_obj_get(args, "mode"), NULL);
       if (mode && *mode) port_chmod(dir, (unsigned)strtol(mode, NULL, 8) & 0777);
       jbuf_t t;
@@ -2613,7 +2913,7 @@ static void handle_transfer(proto_t *p, slot_t *s, const jval_t *cmd) {
     }
     return;
   }
-  api_fail(s, "unknown_method", "files-transfer: unknown method");
+  api_fail(s, "unknown_method", "files: unknown method");
 }
 
 static void on_transfer_done(curlu_req_t *req, long status, const char *body, size_t len,
@@ -2935,6 +3235,10 @@ static void pipe_try_finish(slot_t *s) {
     uv_timer_stop(&s->timer);
     s->timer_started = 0;
   }
+  if (s->pipe_sandbox_unavailable) {
+    pipe_report(s, "sandbox_unavailable", "this platform has no sandbox: only mode full can run", 0);
+    return;
+  }
   if (s->pipe_xfer_failed) {
     pipe_report(s, "transfer_failed", "the stream did not reach its end", 0);
     return;
@@ -2978,6 +3282,7 @@ static void pipe_spawn(slot_t *s, int dir) {
   /* the sandbox applies to pipes too: same profile as exec */
   int sandboxed = s->sandbox_mode[0] && strcmp(s->sandbox_mode, "full") != 0;
   if (sandboxed && !port_sandbox_supported()) {
+    s->pipe_sandbox_unavailable = 1;
     s->proc_exited = 1;
     s->err_closed = 1;
     s->out_closed = 1;
@@ -2985,9 +3290,9 @@ static void pipe_spawn(slot_t *s, int dir) {
     pipe_try_finish(s);
     return;
   }
-  char roots_p[16][1024];
+  char roots_p[17][1024];
   int rp = 0;
-  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_roots(p, roots_p, 16, &rp, 0);
+  if (sandboxed && strcmp(s->sandbox_mode, "rw") == 0) collect_write_roots(p, roots_p, 17, &rp);
   int cap = 16 + rp * 3 + 12;
   char **argv = arena_alloc(&s->arena, sizeof(char *) * (size_t)cap);
   if (!argv) {
@@ -3079,6 +3384,7 @@ static void pipe_spawn(slot_t *s, int dir) {
   int rc = uv_spawn(loop, &s->proc, &opts);
   if (rc != 0) {
     log_warn("pipe seq=%ld: cannot spawn: %s", s->seq, uv_strerror(rc));
+    if (sandboxed) s->pipe_sandbox_unavailable = 1;
     s->proc_exited = 1;
     s->err_closed = 1;
     s->out_closed = 1;
@@ -3123,11 +3429,14 @@ static void handle_pipe(proto_t *p, slot_t *s, const jval_t *cmd, int dir) {
     const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
     if (sess && *sess) {
       char derr[512] = "";
+      const char *scode = NULL;
       char sbuf[PATH_MAX];
-      if (session_dir(p, sess, 1, sbuf, sizeof(sbuf), derr, sizeof(derr)) == 0) {
-        s->cwd = arena_strdup(&s->arena, sbuf);
-        s->has_cwd = s->cwd != NULL;
+      if (session_dir(p, sess, 1, sbuf, sizeof(sbuf), derr, sizeof(derr), &scode) != 0) {
+        api_fail(s, scode ? scode : "workdir_invalid", derr);
+        return;
       }
+      s->cwd = arena_strdup(&s->arena, sbuf);
+      s->has_cwd = s->cwd != NULL;
     }
   }
   s->timeout_ms = 0;
@@ -3411,7 +3720,13 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
       if (sess && *sess) {
         char derr[512] = "";
-        if (session_dir(p, sess, 1, cwd_buf, sizeof(cwd_buf), derr, sizeof(derr)) == 0) cwd = cwd_buf;
+        const char *scode = NULL;
+        if (session_dir(p, sess, 1, cwd_buf, sizeof(cwd_buf), derr, sizeof(derr), &scode) != 0) {
+          j->used = 0;
+          api_fail(s, scode ? scode : "workdir_invalid", derr);
+          return;
+        }
+        cwd = cwd_buf;
       }
     }
 
@@ -3422,9 +3737,9 @@ static void handle_job(proto_t *p, slot_t *s, const jval_t *cmd) {
       api_fail(s, "sandbox_unavailable", "this platform has no sandbox: only mode full can run");
       return;
     }
-    char roots_j[16][1024];
+    char roots_j[17][1024];
     int rj = 0;
-    if (sandboxed && strcmp(mode, "rw") == 0) collect_roots(p, roots_j, 16, &rj, 0);
+    if (sandboxed && strcmp(mode, "rw") == 0) collect_write_roots(p, roots_j, 17, &rj);
     int cap = 16 + rj * 3 + 12;
     char **argv = calloc((size_t)cap, sizeof(char *));
     char *argv_owned[8];
@@ -3708,6 +4023,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
   s->pipe_stderr_len = 0;
   s->pipe_stderr[0] = '\0';
   s->pipe_timed_out = 0;
+  s->pipe_sandbox_unavailable = 0;
   s->pipe_xfer_done = 0;
   s->pipe_xfer_status = 0;
   s->pipe_xfer_failed = 0;
@@ -3756,7 +4072,7 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
       slot_t *o = &p->slots[i];
       if (o == s || o->state != SLOT_RUNNING || o->seq != target || o->proc_exited || !o->proc_open) continue;
       o->cancelled = 1;
-      slot_kill(o, SIGTERM);
+      slot_kill(o, SIGKILL);
       killed = 1;
       break;
     }
@@ -3796,10 +4112,6 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     handle_job(p, s, cmd);
     return;
   }
-  if (strcmp(api_name, "files-transfer") == 0) {
-    handle_transfer(p, s, cmd);
-    return;
-  }
   if (strcmp(api_name, "shell") == 0 && strcmp(method, "pipeFromDevice") == 0) {
     handle_pipe(p, s, cmd, 1);
     return;
@@ -3825,10 +4137,16 @@ static void slot_start_command(slot_t *s, const jval_t *cmd) {
     const char *sess = json_str(json_obj_get(cmd, "session"), NULL);
     if (sess && *sess) {
       char derr[512] = "";
-      if (session_dir(p, sess, 1, session_cwd, sizeof(session_cwd), derr, sizeof(derr)) == 0) cwd = session_cwd;
+      const char *scode = NULL;
+      if (session_dir(p, sess, 1, session_cwd, sizeof(session_cwd), derr, sizeof(derr), &scode) != 0) {
+        api_fail(s, scode ? scode : "workdir_invalid", derr);
+        return;
+      }
+      cwd = session_cwd;
     }
   }
-  if (!cwd) cwd = p->app->cfg.workdir[0] ? p->app->cfg.workdir : NULL;
+  char inherit_cwd[PATH_MAX];
+  if (!cwd && port_getcwd(inherit_cwd, sizeof(inherit_cwd)) == 0) cwd = inherit_cwd;
   int timeout_s = 0;
   const jval_t *tv = json_obj_get(args, "timeout");
   if (!tv) tv = json_obj_get(cmd, "timeout");
@@ -3898,7 +4216,8 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
     }
     log_warn("commands: 409 %s", code ? code : "");
     if (code && strcmp(code, "client-epoch-stale") == 0) {
-      stale_instance_exit(p, "commands");
+      if (adopt_server_client_epoch(p, root)) reset_generation(p, "client-epoch-stale");
+      else stale_instance_exit(p, "commands");
       return;
     }
     char codebuf[64];
@@ -3907,8 +4226,7 @@ static void on_fetch_response(curlu_req_t *req, long status, const char *body, s
     return;
   }
   if (status == 401) {
-    log_error("commands: token rejected (401)");
-    schedule_retry(p, 30000);
+    handle_token_rejected(p, "commands");
     return;
   }
   if (status != 200 || !root) {
@@ -4438,6 +4756,9 @@ int proto_start(app_t *app, uv_loop_t *loop, proto_t **out, char *err, size_t er
   state_load(p);
   if (app->cfg.server[0] && app->cfg.token[0]) {
     do_announce(p);
+  } else if (app->cfg.server[0]) {
+    log_info("no node token: starting enrollment at %s", app->cfg.server);
+    schedule_retry(p, 0);
   } else {
     log_warn("no server or node token in the config: the remote loop stays idle");
   }

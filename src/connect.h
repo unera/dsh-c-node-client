@@ -16,4 +16,13 @@
  */
 int connect_cmd(const char *target, const char *name, char *err, size_t errsz);
 
+/* Shared with the daemon (proto.c): the line editor for config.yaml, the
+   credentials writer that preserves every server and the client_nonce, and a
+   hex random generator (uuid / nonce). */
+int connect_config_set_key(const char *path, const char *key, const char *value, char *err, size_t errsz);
+/* token NULL/empty removes the entry for url; nonce NULL keeps the stored one. */
+int connect_credentials_save(const char *path, const char *url, const char *token,
+                             const char *nonce, char *err, size_t errsz);
+void connect_random_hex(char *out, size_t bytes);
+
 #endif

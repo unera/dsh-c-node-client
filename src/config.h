@@ -23,6 +23,7 @@ typedef struct config {
   /* remote dsh-nodes server: base URL and the node token */
   char server[512];
   char token[512];
+  char client_nonce[256];  /* the enrollment secret from credentials.yaml */
 
   /* the node's own rules, the same names as in config.yaml */
   char name[128];

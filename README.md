@@ -41,7 +41,7 @@ a `state` frame), never recomputed by the client.
   roots; atomic writes, `ifVersion` staleness check, `ambiguous_edit`;
 - `job`: `start`, `output` (one ring per job for both streams, absolute offsets),
   `kill`, `list`; `MAX_JOBS=8`, ring 128 KiB each, allocated once at start;
-- `files-transfer`: `copyFromDevice` (streams the file as `POST /v1/upload-file?seq=…`,
+- `files`: `copyFromDevice` (streams the file as `POST /v1/upload-file?seq=…`,
   `x-mode` from the file) and `copyToDevice` (streams the answer into `<path>.inprogress`,
   checks `x-sha256`, renames atomically); SHA-256 is computed while streaming;
 - `shell.pipeFromDevice` / `shell.pipeToDevice`: live streams — the child's stdout

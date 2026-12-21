@@ -92,6 +92,19 @@ class FakeNode {
       res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
       res.end(text)
     }
+    // public enrollment routes (no bearer token yet)
+    if (url.pathname === '/dsh-nodes/v1/enroll' && req.method === 'POST') {
+      this.enrollPosts = (this.enrollPosts ?? 0) + 1
+      return json(202, { status: 'pending', uuid: entry.body?.uuid })
+    }
+    const enrollPoll = /^\/dsh-nodes\/v1\/enroll\/([^/]+)$/.exec(url.pathname)
+    if (enrollPoll && req.method === 'GET') {
+      this.enrollPolls = (this.enrollPolls ?? 0) + 1
+      if (this.enrollPolls >= (this.enrollApproveAfter ?? 1)) {
+        return json(200, { status: 'approved', token: this.token, node: this.nodeId, alias: 'test' })
+      }
+      return json(202, { status: 'pending' })
+    }
     // every node route needs the bearer token — a fake that skips this hides a client bug
     if (url.pathname.startsWith('/dsh-nodes/v1/') && entry.headers.authorization !== `Bearer ${this.token}`) {
       return json(401, { code: 'unauthorized', message: 'no node token' })
@@ -102,6 +115,7 @@ class FakeNode {
         return json(409, {
           code: 'client-epoch-stale',
           message: `поколение клиента ${entry.body.client_epoch} старше известного ${this.clientEpoch}: это старый экземпляр узла`,
+          ...(this.noEpochHint ? {} : { client_epoch: this.clientEpoch }),
         })
       }
       if (this.announceEpochMismatch) {
@@ -1039,7 +1053,10 @@ test('announce declares shell, session and files with own versions and rules', a
   await ready
   const announce = await waitFor(() => fake.requests.find((r) => r.path === '/dsh-nodes/v1/announce'), 'announce')
   const names = announce.body.apis.map((a) => a.name)
-  assert.deepStrictEqual(names, ['shell', 'session', 'files', 'job', 'files-transfer'])
+  assert.deepStrictEqual(names, ['shell', 'session', 'files', 'job'])
+  const filesApi = announce.body.apis.find((a) => a.name === 'files')
+  const fileMethods = filesApi.methods.map((m) => m.method)
+  assert.ok(fileMethods.includes('copyToDevice') && fileMethods.includes('copyFromDevice'))
   for (const api of announce.body.apis) {
     assert.match(api.version, /^c-dshnc-\d+\.\d+\.\d+$/, `api ${api.name} has its own version`)
     assert.ok(Array.isArray(api.methods) && api.methods.length >= 1)
@@ -1085,7 +1102,7 @@ test('session: cwd, mkdir, chdir, id and ping', async (t) => {
 
   const mk = await call(204, 'mkdir', { args: { path: join(dir, 'sess-1', 'sub') } })
   assert.strictEqual(mk.ok, true)
-  assert.match(mk.results[0].text, /created":true/)
+  assert.match(mk.results[0].text, / \(created\)$/)
 
   const ch = await call(205, 'chdir', { args: { path: join(dir, 'sess-1', 'sub') } })
   assert.strictEqual(ch.ok, true)
@@ -1108,6 +1125,39 @@ test('session: cwd, mkdir, chdir, id and ping', async (t) => {
   fake.pushState()
   const res = await r
   assert.strictEqual(res.results[0].text.trim(), join(dir, 'sess-1', 'sub'))
+})
+
+test('session errors are returned instead of running in a foreign directory', async (t) => {
+  const fake = await new FakeNode().start(t)
+  const dir = mkdtempSync(join(tmpdir(), 'cdshnc-bad-sess-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const home = makeHome(t, fake, { workdir: dir, roots: `[${dir}]` })
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
+
+  const exec = fake.waitResult(931)
+  fake.queue.push({
+    seq: 931, api: fake.apiId('shell'), method: 'exec',
+    args: { command: 'pwd' }, timeout: 10, session: '..', sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 931
+  fake.pushState()
+  const r1 = await exec
+  assert.strictEqual(r1.ok, false)
+  assert.strictEqual(r1.code, 'bad_session')
+
+  const mk = fake.waitResult(932)
+  fake.queue.push({
+    seq: 932, api: fake.apiId('session'), method: 'mkdir',
+    args: { path: join(dir, 'x') }, timeout: 10, sandbox: { mode: 'full' },
+  })
+  fake.maxCommandno = 932
+  fake.pushState()
+  const r2 = await mk
+  assert.strictEqual(r2.ok, false)
+  assert.strictEqual(r2.code, 'bad_session')
 })
 
 test('files: write, read, edit, list, stat and path denial', async (t) => {
@@ -1243,7 +1293,7 @@ test('job: start, read output by offset, kill and list', async (t) => {
 })
 
 
-test('files-transfer: copyFromDevice uploads, copyToDevice downloads and verifies sha256', async (t) => {
+test('files: copyFromDevice uploads, copyToDevice downloads and verifies sha256', async (t) => {
   const fake = await new FakeNode().start(t)
   const dir = mkdtempSync(join(tmpdir(), 'cdshnc-tr-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1252,7 +1302,7 @@ test('files-transfer: copyFromDevice uploads, copyToDevice downloads and verifie
   await ready
   await waitFor(() => fake.connections >= 1, 'websocket connection')
   await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
-  const tid = fake.apiId('files-transfer')
+  const tid = fake.apiId('files')
 
   const call = async (seq, method, args) => {
     const p = fake.waitResult(seq)
@@ -1680,9 +1730,69 @@ test('pipe timeoutMs is honoured in milliseconds', async (t) => {
 })
 
 
-test('a stale client_epoch makes the old instance exit', async (t) => {
+test('a daemon without a token enrolls itself and saves the issued token', async (t) => {
+  const fake = await new FakeNode().start(t)
+  fake.enrollApproveAfter = 1
+  const home = makeHome(t, fake)
+  rmSync(join(home.dir, 'credentials.yaml'))
+  const { ready } = startClient(t, home)
+  await ready
+  const post = await waitFor(
+    () => fake.requests.find((r) => r.method === 'POST' && r.path === '/dsh-nodes/v1/enroll'),
+    'enroll POST', 4000)
+  assert.ok(post.body.uuid && typeof post.body.uuid === 'string')
+  assert.ok(post.body.nonce && typeof post.body.nonce === 'string')
+  assert.match(readFileSync(join(home.dir, 'config.yaml'), 'utf8'), new RegExp(`id: "${post.body.uuid}"`))
+  await waitFor(() => fake.connections >= 1, 'websocket after enrollment approval', 10000)
+  const creds = readFileSync(join(home.dir, 'credentials.yaml'), 'utf8')
+  assert.match(creds, /client_nonce:/)
+  assert.ok(creds.includes(fake.token), 'the issued token is saved')
+  const announce = fake.requests.find((r) => r.method === 'PUT' && r.path === '/dsh-nodes/v1/announce')
+  assert.ok(announce && announce.headers.authorization === `Bearer ${fake.token}`)
+})
+
+test('a rejected token (401) is cleared and the daemon enrolls again', async (t) => {
+  const fake = await new FakeNode().start(t)
+  fake.enrollApproveAfter = 1
+  const home = makeHome(t, fake)
+  writeFileSync(join(home.dir, 'credentials.yaml'),
+    `servers:\n  - url: ${fake.base}\n    token: stale-token\n`)
+  const { ready } = startClient(t, home)
+  await ready
+  await waitFor(
+    () => fake.requests.find((r) => r.method === 'POST' && r.path === '/dsh-nodes/v1/enroll'),
+    'enroll POST after 401', 5000)
+  await waitFor(() => fake.connections >= 1, 'websocket after re-enrollment', 10000)
+  const creds = readFileSync(join(home.dir, 'credentials.yaml'), 'utf8')
+  assert.ok(!creds.includes('stale-token'), 'the rejected token is gone')
+  assert.ok(creds.includes(fake.token), 'the new token is saved')
+  assert.match(creds, /client_nonce:/)
+})
+
+test('a stale client_epoch adopts the server number and announces again', async (t) => {
   const fake = await new FakeNode().start(t)
   fake.clientEpoch = 3
+  const home = makeHome(t, fake)
+  const { ready } = startClient(t, home)
+  await ready
+  // first announce (1) gets 409 with client_epoch=3, the client adopts it and sends 4
+  const announces = await waitFor(
+    () => {
+      const list = fake.requests.filter((r) => r.path === '/dsh-nodes/v1/announce')
+      return list.length >= 2 ? list : null
+    }, 'second announce')
+  assert.deepStrictEqual(announces.map((r) => r.body.client_epoch), [1, 4])
+  await waitFor(() => fake.connections >= 1, 'websocket connection')
+  const state = await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'state frame')
+  assert.strictEqual(state.client_epoch, 4)
+  const st = await status(home.sock)
+  assert.strictEqual(st.clientEpoch, 4)
+})
+
+test('a stale client_epoch without the server number still exits 0', async (t) => {
+  const fake = await new FakeNode().start(t)
+  fake.clientEpoch = 3
+  fake.noEpochHint = true
   const home = makeHome(t, fake)
   const { child, ready } = startClient(t, home)
   await ready
@@ -1714,7 +1824,7 @@ test('commands inherit the daemon environment and locale (no forced C locale)', 
   assert.strictEqual(o.stdout, want)
 })
 
-test('files-transfer: mode must be an octal string, not silently chmod 0', async (t) => {
+test('files: copyToDevice mode must be an octal string, not silently chmod 0', async (t) => {
   const fake = await new FakeNode().start(t)
   const dir = mkdtempSync(join(tmpdir(), 'cdshnc-mode-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1723,7 +1833,7 @@ test('files-transfer: mode must be an octal string, not silently chmod 0', async
   await ready
   await waitFor(() => fake.connections >= 1, 'websocket connection')
   await waitFor(() => fake.frames.find((f) => f.t === 'state'), 'first state')
-  const tid = fake.apiId('files-transfer')
+  const tid = fake.apiId('files')
   const call = async (seq, method, args) => {
     const p = fake.waitResult(seq)
     fake.queue.push({ seq, api: tid, method, args, timeout: 10, sandbox: { mode: 'full' } })

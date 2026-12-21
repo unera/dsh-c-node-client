@@ -193,7 +193,7 @@ static void yaml_quote(const char *s, char *out, size_t sz) {
 }
 
 /* Set `key: value` in a flat YAML file, keeping the rest of the text as is. */
-static int config_set_key(const char *path, const char *key, const char *value, char *err, size_t errsz) {
+int connect_config_set_key(const char *path, const char *key, const char *value, char *err, size_t errsz) {
   FILE *f = fopen(path, "rb");
   char *text = NULL;
   size_t len = 0;
@@ -281,9 +281,11 @@ typedef struct cred_entry {
   char token[600];
 } cred_entry_t;
 
-static int credentials_save(const char *path, const char *url, const char *token, char *err, size_t errsz) {
+int connect_credentials_save(const char *path, const char *url, const char *token,
+                             const char *nonce, char *err, size_t errsz) {
   cred_entry_t entries[64];
   int count = 0;
+  char existing_nonce[256] = "";
   FILE *f = fopen(path, "rb");
   if (f) {
     yaml_parser_t parser;
@@ -299,7 +301,9 @@ static int credentials_save(const char *path, const char *url, const char *token
             yaml_node_t *v = yaml_document_get_node(&doc, pair->value);
             if (!k || !v || k->type != YAML_SCALAR_NODE) continue;
             const char *key = (const char *)k->data.scalar.value;
-            if (strcmp(key, "servers") == 0 && v->type == YAML_SEQUENCE_NODE) {
+            if (strcmp(key, "client_nonce") == 0 && v->type == YAML_SCALAR_NODE) {
+              snprintf(existing_nonce, sizeof(existing_nonce), "%s", (const char *)v->data.scalar.value);
+            } else if (strcmp(key, "servers") == 0 && v->type == YAML_SEQUENCE_NODE) {
               yaml_node_item_t *it;
               for (it = v->data.sequence.items.start; it < v->data.sequence.items.top; it++) {
                 yaml_node_t *item = yaml_document_get_node(&doc, *it);
@@ -336,19 +340,30 @@ static int credentials_save(const char *path, const char *url, const char *token
   }
   int found = 0;
   for (int i = 0; i < count; i++) {
-    if (strcmp(entries[i].url, url) == 0) {
-      snprintf(entries[i].token, sizeof(entries[i].token), "%s", token);
-      found = 1;
+    if (strcmp(entries[i].url, url) != 0) continue;
+    found = 1;
+    if (token && *token) snprintf(entries[i].token, sizeof(entries[i].token), "%s", token);
+    else {
+      /* drop the token entry: keep the order of the others */
+      for (int k = i; k + 1 < count; k++) entries[k] = entries[k + 1];
+      count--;
+      i--;
     }
   }
-  if (!found && count < 64) {
+  if (!found && token && *token && count < 64) {
     snprintf(entries[count].url, sizeof(entries[count].url), "%s", url);
     snprintf(entries[count].token, sizeof(entries[count].token), "%s", token);
     count++;
   }
+  const char *use_nonce = (nonce && *nonce) ? nonce : (existing_nonce[0] ? existing_nonce : NULL);
 
   jbuf_t out;
   jb_init(&out);
+  if (use_nonce) {
+    char qn[600];
+    yaml_quote(use_nonce, qn, sizeof(qn));
+    jb_printf(&out, "client_nonce: %s\n", qn);
+  }
   jb_puts(&out, "servers:\n");
   for (int i = 0; i < count; i++) {
     char q1[1200], q2[1200];
@@ -377,7 +392,7 @@ static int credentials_save(const char *path, const char *url, const char *token
 
 /* ── the command ─────────────────────────────────────────────────────── */
 
-static void random_hex(char *out, size_t bytes) {
+void connect_random_hex(char *out, size_t bytes) {
   unsigned char buf[64];
   if (bytes > sizeof(buf)) bytes = sizeof(buf);
   if (uv_random(NULL, NULL, buf, bytes, 0, NULL) != 0) {
@@ -392,11 +407,11 @@ static void random_hex(char *out, size_t bytes) {
 }
 
 static void save_all(const config_t *cfg, const char *base, const char *token, const char *uuid,
-                     const char *name, char *err, size_t errsz) {
-  config_set_key(cfg->config_path, "server", base, err, errsz);
-  if (uuid && *uuid) config_set_key(cfg->config_path, "id", uuid, err, errsz);
-  if (name && *name) config_set_key(cfg->config_path, "name", name, err, errsz);
-  credentials_save(cfg->credentials_path, base, token, err, errsz);
+                     const char *name, const char *nonce, char *err, size_t errsz) {
+  connect_config_set_key(cfg->config_path, "server", base, err, errsz);
+  if (uuid && *uuid) connect_config_set_key(cfg->config_path, "id", uuid, err, errsz);
+  if (name && *name) connect_config_set_key(cfg->config_path, "name", name, err, errsz);
+  connect_credentials_save(cfg->credentials_path, base, token, nonce, err, errsz);
 }
 
 int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
@@ -409,7 +424,10 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
 
   char uuid[130];
   if (cfg.id[0]) snprintf(uuid, sizeof(uuid), "%s", cfg.id);
-  else random_hex(uuid, 16);
+  else connect_random_hex(uuid, 16);
+  char nonce[256];
+  if (cfg.client_nonce[0]) snprintf(nonce, sizeof(nonce), "%s", cfg.client_nonce);
+  else connect_random_hex(nonce, 24);
 
   uv_loop_t loop;
   uv_loop_init(&loop);
@@ -450,7 +468,7 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
       if (r.status == 200 && root) {
         const char *token = json_str(json_obj_get(root, "token"), NULL);
         if (token) {
-          save_all(&cfg, base, token, uuid, node_name, err, errsz);
+          save_all(&cfg, base, token, uuid, node_name, nonce, err, errsz);
           if (!err[0]) {
             printf("paired: node=%ld alias=%s\n",
                    (long)(json_obj_get(root, "node") && json_obj_get(root, "node")->type == J_NUM
@@ -470,8 +488,6 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
     }
   } else {
     /* enrollment: request, then wait for a human to approve it in the admin panel */
-    char nonce[130];
-    random_hex(nonce, 24);
     jbuf_t body;
     jb_init(&body);
     jb_puts(&body, "{\"uuid\":");
@@ -505,7 +521,7 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
           jval_t *root = json_parse(&a, r.body, &perr);
           const char *token = root ? json_str(json_obj_get(root, "token"), NULL) : NULL;
           if (token) {
-            save_all(&cfg, base, token, uuid, node_name, err, errsz);
+            save_all(&cfg, base, token, uuid, node_name, nonce, err, errsz);
             if (!err[0]) {
               printf("approved: server=%s\n", base);
               rc = 0;
