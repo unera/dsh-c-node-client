@@ -58,7 +58,7 @@ jobs:
       - uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
-          update: false
+          update: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-cmake
@@ -67,7 +67,7 @@ jobs:
             mingw-w64-x86_64-libuv
             mingw-w64-x86_64-libyaml
             mingw-w64-x86_64-curl
-            mingw-w64-x86_64-fltk
+            mingw-w64-x86_64-fltk1.3
             git
       - name: build static libyaml
         shell: msys2 {0}
