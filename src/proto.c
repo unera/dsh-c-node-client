@@ -1818,6 +1818,41 @@ static int split_args(slot_t *s, const char *tmpl, const char *prompt, int has_p
   return count;
 }
 
+/* Emit a parsed JSON value back as JSON (the `hidden` object of an approval
+   question travels to the dialog untouched: session, turn, title, ...). */
+static void json_emit_value(jbuf_t *b, const jval_t *v) {
+  if (!v || v->type == J_NULL) { jb_puts(b, "null"); return; }
+  if (v->type == J_BOOL) { jb_puts(b, v->boolean ? "true" : "false"); return; }
+  if (v->type == J_NUM) {
+    double d = v->num;
+    if (d == (double)(long long)d) jb_printf(b, "%lld", (long long)d);
+    else jb_printf(b, "%.17g", d);
+    return;
+  }
+  if (v->type == J_STR) { jb_json_str(b, v->str ? v->str : ""); return; }
+  if (v->type == J_ARR) {
+    jb_puts(b, "[");
+    for (size_t i = 0; i < v->count; i++) {
+      if (i) jb_puts(b, ",");
+      json_emit_value(b, v->items[i]);
+    }
+    jb_puts(b, "]");
+    return;
+  }
+  if (v->type == J_OBJ) {
+    jb_puts(b, "{");
+    for (size_t i = 0; i < v->count; i++) {
+      if (i) jb_puts(b, ",");
+      jb_json_str(b, v->keys && v->keys[i] ? v->keys[i] : "");
+      jb_puts(b, ":");
+      json_emit_value(b, v->items[i]);
+    }
+    jb_puts(b, "}");
+    return;
+  }
+  jb_puts(b, "null");
+}
+
 static void slot_start_approve(slot_t *s, const jval_t *cmd) {
   proto_t *p = s->p;
   s->is_approve = 1;
@@ -1886,6 +1921,10 @@ static void slot_start_approve(slot_t *s, const jval_t *cmd) {
   }
   jb_puts(&payload, ",\"about\":");
   jb_json_str(&payload, about);
+  jb_puts(&payload, ",\"hidden\":");
+  const jval_t *hidden = json_obj_get(args, "hidden");
+  if (hidden && hidden->type == J_OBJ) json_emit_value(&payload, hidden);
+  else jb_puts(&payload, "null");
   jb_puts(&payload, "}");
   if (payload.oom) {
     slot_answer_static(s, OOM_RESULT);

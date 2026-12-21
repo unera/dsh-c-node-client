@@ -954,7 +954,8 @@ test('a local approver asks the human and reports allow/deny', async (t) => {
   const r = fake.waitResult(101)
   fake.queue.push({
     seq: 101, api: -1, method: '#INTERNAL.APPROVE', timeout: 5,
-    args: { id: 'q1', mode: 'rw', text: 'позволить запись?', for: { node: 7, name: 'nbw' } },
+    args: { id: 'q1', mode: 'rw', text: 'позволить запись?', for: { node: 7, name: 'nbw' },
+      hidden: { session: 'sess-1', sessionTitle: 'Тест', turn: '7', callId: 'call-1', node: { id: 7, name: 'nbw' }, mode: 'rw' } },
     session: 'sess-1', question: { rootCallId: 'root-1', callId: 'call-1' },
   })
   fake.maxCommandno = 101
@@ -976,6 +977,7 @@ test('a local approver asks the human and reports allow/deny', async (t) => {
   assert.match(seen, /for=7/)
   assert.match(seen, /about=self/)
   assert.match(seen, /"text":"позволить запись\?"/)
+  assert.match(seen, /"hidden":\{"session":"sess-1","sessionTitle":"Тест","turn":"7"/)
 
   // a "no" from the human is an answer, not a failed command
   const r2 = fake.waitResult(102)

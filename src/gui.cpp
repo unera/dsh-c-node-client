@@ -508,6 +508,8 @@ struct Ui {
   Fl_Input *arena_bytes = NULL, *ping = NULL, *ping_factor = NULL;
   Fl_Spinner *max_conc = NULL;
   Fl_Input *sig_int = NULL, *sig_term = NULL;
+  Fl_Hold_Browser *approvals = NULL;
+  Fl_Output *approvals_path_out = NULL;
   Fl_Choice *approval_mode = NULL;
   Fl_Box *ext_lbl = NULL;
   Fl_Input *ext_cmd = NULL;
@@ -927,6 +929,52 @@ static bool apply_autostart_sync(bool want, int sel, string &err) {
   return ok;
 }
 
+/* ── saved approvals: allow without a dialog for a session or a turn ──── */
+
+static string approvals_file_path() {
+  return string(g_cfg.home) + "/c-dshnc.approvals";
+}
+
+static vector<string> approvals_load() {
+  vector<string> out;
+  string text;
+  if (!read_file(approvals_file_path(), text)) return out;
+  size_t pos = 0;
+  while (pos < text.size()) {
+    size_t nl = text.find('\n', pos);
+    string line = trim_copy(text.substr(pos, nl == string::npos ? string::npos : nl - pos));
+    pos = nl == string::npos ? text.size() : nl + 1;
+    if (line.empty() || line[0] == '#') continue;
+    bool dup = false;
+    for (const string &e : out) if (e == line) { dup = true; break; }
+    if (!dup) out.push_back(line);
+  }
+  return out;
+}
+
+static bool approvals_write(const vector<string> &list) {
+  string text;
+  for (const string &e : list) { text += e; text += '\n'; }
+  mkdirs(string(g_cfg.home));
+  return write_file_mode(approvals_file_path(), text, 0600);
+}
+
+static bool approvals_has(const string &key) {
+  if (key.empty()) return false;
+  vector<string> list = approvals_load();
+  for (const string &e : list) if (e == key) return true;
+  return false;
+}
+
+static bool approvals_add(const string &raw) {
+  string key = trim_copy(raw);
+  if (key.empty() || key.find('\n') != string::npos || key.find('\r') != string::npos) return false;
+  vector<string> list = approvals_load();
+  for (const string &e : list) if (e == key) return true;
+  list.push_back(key);
+  return approvals_write(list);
+}
+
 /* ── approval dialog ─────────────────────────────────────────────────── */
 
 struct ApproveCtx {
@@ -935,6 +983,10 @@ struct ApproveCtx {
   int remaining = 0;
   Fl_Box *countdown = NULL;
   bool timed_out = false;
+  string session_key;
+  string turn_key;
+  Fl_Check_Button *chk_session = NULL;
+  Fl_Check_Button *chk_turn = NULL;
 };
 
 static void approve_done(ApproveCtx *c, int allow) {
@@ -959,12 +1011,22 @@ static void approve_timer(void *ud) {
   Fl::repeat_timeout(1.0, approve_timer, ud);
 }
 
-static void approve_allow_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *)ud, 1); }
+static void approve_allow_cb(Fl_Widget *, void *ud) {
+  ApproveCtx *c = (ApproveCtx *)ud;
+  // Remembering is only about allowing: a denied answer never writes a grant.
+  if (c->chk_session && c->chk_session->value() && !c->session_key.empty()) {
+    approvals_add(c->session_key);
+  } else if (c->chk_turn && c->chk_turn->value() && !c->turn_key.empty()) {
+    approvals_add(c->turn_key);
+  }
+  approve_done(c, 1);
+}
 static void approve_deny_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *)ud, 0); }
 static void approve_close_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *)ud, 0); }
 
 static int run_approve_dialog(const string &payload, int ttl_override) {
   string prompt, details, title = "Запрос разрешения", mode, id, session, for_name, about;
+  string hidden_session, hidden_turn, hidden_title;
   int for_node = 0;
   bool have_json = false;
   if (!payload.empty() && payload[0] == '{') {
@@ -990,6 +1052,14 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
           const char *ci = json_str(json_obj_get(q, "callId"), "");
           if (*rc || *ci) details += sfmt("вопрос: %s / %s\n", rc, ci);
         }
+        jval_t *h = json_obj_get(v, "hidden");
+        if (h && h->type == J_OBJ) {
+          hidden_session = json_str(json_obj_get(h, "session"), "");
+          hidden_title = json_str(json_obj_get(h, "sessionTitle"), "");
+          const jval_t *turnv = json_obj_get(h, "turn");
+          if (turnv && turnv->type == J_STR) hidden_turn = turnv->str ? turnv->str : "";
+          else if (turnv && turnv->type == J_NUM) hidden_turn = sfmt("%ld", (long)turnv->num);
+        }
       }
       arena_destroy(&a);
     }
@@ -998,7 +1068,12 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   if (prompt.empty()) prompt = "(текст запроса не задан)";
   details += sfmt("режим: %s\n", mode.empty() ? "?" : mode.c_str());
   if (!id.empty()) details += sfmt("id: %s\n", id.c_str());
-  if (!session.empty()) details += sfmt("сессия: %s\n", session.c_str());
+  string sess_key_src = hidden_session.empty() ? session : hidden_session;
+  if (!sess_key_src.empty()) {
+    if (!hidden_title.empty()) details += sfmt("сессия: %s (%s)\n", hidden_title.c_str(), sess_key_src.c_str());
+    else details += sfmt("сессия: %s\n", sess_key_src.c_str());
+  }
+  if (!hidden_turn.empty()) details += sfmt("ход: %s\n", hidden_turn.c_str());
   if (!for_name.empty() && for_node) details += sfmt("для: %s (node %d)\n", for_name.c_str(), for_node);
   else if (!for_name.empty()) details += sfmt("для: %s\n", for_name.c_str());
   else if (for_node) details += sfmt("для: node %d\n", for_node);
@@ -1011,9 +1086,23 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
     if (e && *e) ttl = atoi(e);
   }
 
+  string session_key, turn_key;
+  if (!sess_key_src.empty() && sess_key_src.find('\n') == string::npos && sess_key_src.find('\r') == string::npos) {
+    session_key = trim_copy(sess_key_src);
+  }
+  if (!session_key.empty() && !hidden_turn.empty() && hidden_turn.find('\n') == string::npos &&
+      hidden_turn.find('\r') == string::npos) {
+    turn_key = session_key + "#" + trim_copy(hidden_turn);
+  }
+  // A remembered grant answers allow at once, without opening the dialog.
+  if (!session_key.empty() && approvals_has(session_key)) return 0;
+  if (!turn_key.empty() && approvals_has(turn_key)) return 0;
+
   ApproveCtx ctx;
   ctx.remaining = ttl;
-  int W = 620, H = 460;
+  ctx.session_key = session_key;
+  ctx.turn_key = turn_key;
+  int W = 620, H = 520;
   Fl_Window win(W, H, title.c_str());
   ctx.win = &win;
   win.callback(approve_close_cb, &ctx);
@@ -1039,7 +1128,14 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   dview.buffer(dbuf);
   dview.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  Fl_Box countdown(20, 370, 220, 24, "");
+  Fl_Check_Button chk_session(20, 372, 420, 24, "Запомнить решение для сессии");
+  Fl_Check_Button chk_turn(20, 398, 420, 24, "Запомнить для текущего хода");
+  ctx.chk_session = &chk_session;
+  ctx.chk_turn = &chk_turn;
+  if (session_key.empty()) chk_session.deactivate();
+  if (turn_key.empty()) chk_turn.deactivate();
+
+  Fl_Box countdown(20, 430, 220, 24, "");
   ctx.countdown = &countdown;
   if (ttl > 0) {
     char buf[64];
@@ -1047,8 +1143,8 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
     countdown.copy_label(buf);
   }
 
-  Fl_Button deny(20, 406, 130, 36, "Отклонить");
-  Fl_Button allow(W - 170, 406, 150, 36, "Разрешить");
+  Fl_Button deny(20, 466, 130, 36, "Отклонить");
+  Fl_Button allow(W - 170, 466, 150, 36, "Разрешить");
   allow.callback(approve_allow_cb, &ctx);
   deny.callback(approve_deny_cb, &ctx);
   allow.shortcut(FL_Enter);
@@ -1083,6 +1179,38 @@ static const char *choice_value(Fl_Choice *c, const char **vals, int count) {
   int v = c->value();
   if (v < 0 || v >= count) v = 0;
   return vals[v];
+}
+
+static void approvals_refresh_ui() {
+  if (g_ui.approvals_path_out) g_ui.approvals_path_out->value(approvals_file_path().c_str());
+  if (!g_ui.approvals) return;
+  g_ui.approvals->clear();
+  vector<string> list = approvals_load();
+  for (const string &e : list) g_ui.approvals->add(e.c_str());
+}
+
+static void cb_approvals_refresh(Fl_Widget *, void *) {
+  approvals_refresh_ui();
+  gui_log("список сохранённых подтверждений обновлён");
+}
+
+static void cb_approvals_remove(Fl_Widget *, void *) {
+  if (!g_ui.approvals) return;
+  int v = g_ui.approvals->value();
+  if (v < 1) { gui_log("выберите запись для удаления"); return; }
+  vector<string> list = approvals_load();
+  if ((size_t)v > list.size()) { approvals_refresh_ui(); return; }
+  string key = list[(size_t)v - 1];
+  list.erase(list.begin() + (v - 1));
+  if (!approvals_write(list)) { gui_log("не удалось записать файл сохранённых подтверждений"); return; }
+  approvals_refresh_ui();
+  gui_log("подтверждение удалено: " + key);
+}
+
+static void cb_approvals_clear(Fl_Widget *, void *) {
+  if (!approvals_write({})) { gui_log("не удалось очистить файл сохранённых подтверждений"); return; }
+  approvals_refresh_ui();
+  gui_log("все сохранённые подтверждения удалены");
 }
 
 static void update_token_state() {
@@ -1158,6 +1286,7 @@ static void fill_settings() {
   if (g_ui.ext_presets) g_ui.ext_presets->value(0);
   update_approval_visibility();
   g_ui.ttl->value(sfmt("%d", g_cfg.approval_ttl_seconds).c_str());
+  approvals_refresh_ui();
   update_autostart_label(true);
 }
 
@@ -1510,6 +1639,8 @@ static const char *kSampleApprovePayload =
   "{\"text\":\"Узел просит разрешить команду:\\n  rm -rf /tmp/x\\n\\nМодель хочет изменить файлы вне разрешённых каталогов.\","
   "\"mode\":\"full\",\"id\":\"42\",\"session\":\"session-123\","
   "\"question\":{\"rootCallId\":\"r1\",\"callId\":\"c1\"},"
+  "\"hidden\":{\"session\":\"session-123\",\"sessionTitle\":\"Демо\",\"turn\":\"1\","
+  "\"callId\":\"c1\",\"node\":{\"id\":5,\"name\":\"nbw\"},\"mode\":\"full\"},"
   "\"for\":{\"node\":5,\"name\":\"nbw\"},\"about\":\"other\"}";
 
 #ifndef _WIN32
@@ -1578,6 +1709,7 @@ static void cb_demo_approve(Fl_Widget *, void *) {
   if (ttl <= 0) ttl = 30;
   gui_log("открываю встроенный диалог (проверка)");
   int d = run_approve_dialog(kSampleApprovePayload, ttl);
+  approvals_refresh_ui();
   gui_log(d == 0 ? "проверка: разрешено" : "проверка: отклонено/таймаут");
 }
 
@@ -1749,6 +1881,28 @@ static void build_ui() {
        "Внешняя: команда запускается с примером запроса (справа — примеры для zenity/kdialog).\n"
        "Возврат: 0 — разрешено, 1 — отказ/таймаут. Кнопка проверяет выбранный режим.");
   t_appr->end();
+
+  /* ── Сохранённые подтверждения ── */
+  Fl_Group *t_saved = new Fl_Group(10, 34, W - 20, 450, "Подтверждения");
+  y = 48;
+  hint(FX, y, 590, 64,
+       "Автоподтверждение без диалога — только для встроенного диалога.\n"
+       "Строка «session» разрешает всю сессию; «session#turn» — только этот ход.\n"
+       "При «Отклонить» галочки не сохраняются.");
+  y += 70;
+  label(LX, y, LW, "Файл");
+  g_ui.approvals_path_out = new Fl_Output(FX, y, 560, 26);
+  g_ui.approvals_path_out->deactivate();
+  y += 34;
+  label(LX, y, LW, "Записи");
+  g_ui.approvals = new Fl_Hold_Browser(FX, y, 430, 200);
+  Fl_Button *ap_rm = new Fl_Button(FX + 440, y, 130, 28, "Удалить");
+  ap_rm->callback(cb_approvals_remove);
+  Fl_Button *ap_ref = new Fl_Button(FX + 440, y + 34, 130, 28, "Обновить");
+  ap_ref->callback(cb_approvals_refresh);
+  Fl_Button *ap_clr = new Fl_Button(FX + 440, y + 68, 130, 28, "Очистить всё");
+  ap_clr->callback(cb_approvals_clear);
+  t_saved->end();
 
   /* ── Прочее ── */
   Fl_Group *t_misc = new Fl_Group(10, 34, W - 20, 450, "Прочее");
