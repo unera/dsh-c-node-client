@@ -68,6 +68,10 @@ extern "C" {
 #include <mach-o/dyld.h>
 #endif
 
+#ifdef __linux__
+#include <fontconfig/fontconfig.h>
+#endif
+
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -80,6 +84,106 @@ static string g_home;
 static string g_config_file;
 static config_t g_cfg;
 static Fl_Output *g_status = NULL;
+
+/* ── three languages: русский (0), english (1), 中文 (2) ─────────────── */
+
+static int g_lang = 1;
+
+static const char *T(const char *ru, const char *en, const char *zh) {
+  return g_lang == 0 ? ru : (g_lang == 2 ? zh : en);
+}
+
+static int lang_from_tag(const char *tag) {
+  if (!tag) return -1;
+  while (*tag == ' ' || *tag == '\t') tag++;
+  char a = (char)tolower((unsigned char)tag[0]);
+  char b = tag[0] ? (char)tolower((unsigned char)tag[1]) : 0;
+  if (a == 'r' && b == 'u') return 0;
+  if (a == 'z' && b == 'h') return 2;
+  if (a == 'e' && b == 'n') return 1;
+  if (a == 'c' && (b == 0 || b == '.' )) return 1; /* C/POSIX */
+  if (a == 'p') return 1;
+  return -1;
+}
+
+static void apply_ui_font() {
+#ifdef _WIN32
+  if (g_lang == 2) {
+    Fl::set_font(FL_HELVETICA, "Microsoft YaHei");
+    Fl::set_font(FL_HELVETICA_BOLD, "Microsoft YaHei");
+    Fl::set_font(FL_HELVETICA_ITALIC, "Microsoft YaHei");
+    Fl::set_font(FL_HELVETICA_BOLD_ITALIC, "Microsoft YaHei");
+    Fl::set_font(FL_COURIER, "Microsoft YaHei");
+    Fl::set_font(FL_COURIER_BOLD, "Microsoft YaHei");
+    Fl::set_font(FL_COURIER_ITALIC, "Microsoft YaHei");
+    Fl::set_font(FL_COURIER_BOLD_ITALIC, "Microsoft YaHei");
+  }
+#elif defined(__linux__)
+  if (g_lang != 2) return;
+  if (!FcInit()) return;
+  FcPattern *pat = FcPatternCreate();
+  FcCharSet *charset = FcCharSetCreate();
+  if (!pat || !charset) { if (pat) FcPatternDestroy(pat); if (charset) FcCharSetDestroy(charset); return; }
+  /* a font that has Latin, Cyrillic and Chinese glyphs in one family */
+  FcCharSetAddChar(charset, 'A');
+  FcCharSetAddChar(charset, 'z');
+  FcCharSetAddChar(charset, 0x042F); /* Я */
+  FcCharSetAddChar(charset, 0x4E2D); /* 中 */
+  FcPatternAddCharSet(pat, FC_CHARSET, charset);
+  FcPatternAddString(pat, FC_LANG, (const FcChar8 *)"zh-cn");
+  FcConfigSubstitute(NULL, pat, FcMatchPattern);
+  FcDefaultSubstitute(pat);
+  FcResult res;
+  FcPattern *match = FcFontMatch(NULL, pat, &res);
+  FcChar8 *fam = NULL;
+  if (match && FcPatternGetString(match, FC_FAMILY, 0, &fam) == FcResultMatch && fam) {
+    static char family[256];
+    snprintf(family, sizeof(family), "%s", (const char *)fam);
+    static const int fonts[] = {
+      FL_HELVETICA, FL_HELVETICA_BOLD, FL_HELVETICA_ITALIC, FL_HELVETICA_BOLD_ITALIC,
+      FL_COURIER, FL_COURIER_BOLD, FL_COURIER_ITALIC, FL_COURIER_BOLD_ITALIC,
+      FL_TIMES, FL_TIMES_BOLD, FL_TIMES_ITALIC, FL_TIMES_BOLD_ITALIC,
+    };
+    for (int f : fonts) Fl::set_font((Fl_Font)f, family);
+  }
+  if (match) FcPatternDestroy(match);
+  FcPatternDestroy(pat);
+  FcCharSetDestroy(charset);
+#elif defined(__APPLE__)
+  if (g_lang == 2) {
+    Fl::set_font(FL_HELVETICA, "PingFang SC");
+    Fl::set_font(FL_HELVETICA_BOLD, "PingFang SC");
+    Fl::set_font(FL_HELVETICA_ITALIC, "PingFang SC");
+    Fl::set_font(FL_HELVETICA_BOLD_ITALIC, "PingFang SC");
+    Fl::set_font(FL_COURIER, "PingFang SC");
+    Fl::set_font(FL_COURIER_BOLD, "PingFang SC");
+    Fl::set_font(FL_COURIER_ITALIC, "PingFang SC");
+    Fl::set_font(FL_COURIER_BOLD_ITALIC, "PingFang SC");
+  }
+#endif
+}
+
+static void detect_lang(const char *forced) {
+  int l = lang_from_tag(forced);
+  if (l >= 0) { g_lang = l; return; }
+  const char *e = getenv("DSHNC_LANG");
+  l = lang_from_tag(e);
+  if (l >= 0) { g_lang = l; return; }
+  const char *loc = getenv("LC_ALL");
+  if (!loc || !*loc) loc = getenv("LC_MESSAGES");
+  if (!loc || !*loc) loc = getenv("LANG");
+  l = lang_from_tag(loc);
+  if (l >= 0) { g_lang = l; return; }
+#ifdef _WIN32
+  LANGID lid = GetUserDefaultUILanguage();
+  switch (PRIMARYLANGID(lid)) {
+    case LANG_RUSSIAN: g_lang = 0; return;
+    case LANG_CHINESE: g_lang = 2; return;
+    default: g_lang = 1; return;
+  }
+#endif
+  g_lang = 1;
+}
 
 /* ── small helpers ───────────────────────────────────────────────────── */
 
@@ -427,15 +531,17 @@ static bool refresh_status_raw() {
   string answer, err;
   long st = 0;
   if (!ctl_request("GET", "/api/status", "", &st, answer, err) || st != 200) {
-    g_status_text = "демон не запущен (control API недоступен)";
+    g_status_text = T("демон не запущен (control API недоступен)",
+                            "daemon is not running (control API unavailable)",
+                            "守护进程未运行（控制 API 不可用）");
     if (g_status) g_status->value(g_status_text.c_str());
     return false;
   }
   arena_t a;
-  if (!arena_init_plain(&a, 65536)) { g_status_text = "демон: ответ получен"; if (g_status) g_status->value(g_status_text.c_str()); return false; }
+  if (!arena_init_plain(&a, 65536)) { g_status_text = T("демон: ответ получен", "daemon: response received", "守护进程：收到响应"); if (g_status) g_status->value(g_status_text.c_str()); return false; }
   const char *perr = NULL;
   jval_t *v = json_parse(&a, answer.c_str(), &perr);
-  if (!v) { arena_destroy(&a); g_status_text = "демон: не разобран ответ"; if (g_status) g_status->value(g_status_text.c_str()); return false; }
+  if (!v) { arena_destroy(&a); g_status_text = T("демон: не разобран ответ", "daemon: bad response", "守护进程：无法解析响应"); if (g_status) g_status->value(g_status_text.c_str()); return false; }
   const char *ver = json_str(json_obj_get(v, "version"), "?");
   int pid = json_num(json_obj_get(v, "pid"), 0);
   const char *srv = json_str(json_obj_get(v, "server"), "-");
@@ -443,8 +549,11 @@ static bool refresh_status_raw() {
   int announced = json_bool(json_obj_get(v, "announced"), 0);
   int node = json_num(json_obj_get(v, "nodeId"), 0);
   int epoch = json_num(json_obj_get(v, "epoch"), 0);
-  string s = sfmt("демон: pid=%d, c-dshnc %s · %s · %s", pid, ver, srv,
-                  online ? "online" : (announced ? "websocket offline" : "не подключён"));
+  string s = sfmt(T("демон: pid=%d, c-dshnc %s · %s · %s",
+                    "daemon: pid=%d, c-dshnc %s · %s · %s",
+                    "守护进程：pid=%d, c-dshnc %s · %s · %s"), pid, ver, srv,
+                  online ? "online" : (announced ? "websocket offline"
+                                                 : T("не подключён", "not connected", "未连接")));
   if (node) s += sfmt(" · node=%d", node);
   s += sfmt(" · epoch=%d", epoch);
   g_status_text = s;
@@ -561,7 +670,9 @@ static int g_daemon_up = -1;
 static bool refresh_status_label() {
   bool up = refresh_status_raw();
   if (up != (g_daemon_up == 1)) {
-    gui_log(g_status_text.empty() ? string(up ? "демон запущен" : "демон не запущен") : g_status_text);
+    gui_log(g_status_text.empty() ? string(up ? T("демон запущен", "daemon is running", "守护进程正在运行")
+                                              : T("демон не запущен", "daemon is not running", "守护进程未运行"))
+                                  : g_status_text);
   }
   g_daemon_up = up ? 1 : 0;
   if (g_ui.save_restart) {
@@ -627,7 +738,10 @@ static void add_root_path(const string &raw) {
   while (!p.empty() && (p.back() == '\r' || p.back() == '\n' || p.back() == ' ' || p.back() == '\t')) p.pop_back();
   while (!p.empty() && (p.front() == ' ' || p.front() == '\t')) p.erase(p.begin());
   if (p.empty()) return;
-  if (g_ui.roots_model.size() >= CDSHNC_MAX_ROOTS) { set_msg("слишком много roots (максимум 16)"); return; }
+  if (g_ui.roots_model.size() >= CDSHNC_MAX_ROOTS) {
+    set_msg(T("слишком много roots (максимум 16)", "too many roots (max 16)", "roots 太多（最多 16 个）"));
+    return;
+  }
   for (const string &r : g_ui.roots_model) if (r == p) return;
   g_ui.roots_model.push_back(p);
   g_ui.roots->add(p.c_str());
@@ -767,36 +881,36 @@ static bool autostart_kind_apply(int i, bool enable, string &err) {
       if (!file_exists(path)) {
         mkdirs(dir);
         if (!write_file_mode(path, systemd_unit_text(), 0600)) {
-          err = "не удалось записать " + path;
+          err = string(T("не удалось записать ", "cannot write ", "无法写入 ")) + path;
           return false;
         }
       }
-      if (!run_quiet_t("systemctl --user daemon-reload")) { err = "systemctl --user daemon-reload не сработал"; return false; }
-      if (!run_quiet_t("systemctl --user enable " + unit)) { err = "systemctl --user enable не сработал"; return false; }
+      if (!run_quiet_t("systemctl --user daemon-reload")) { err = T("systemctl --user daemon-reload не сработал", "systemctl --user daemon-reload failed", "systemctl --user daemon-reload 失败"); return false; }
+      if (!run_quiet_t("systemctl --user enable " + unit)) { err = T("systemctl --user enable не сработал", "systemctl --user enable failed", "systemctl --user enable 失败"); return false; }
     } else {
-      if (!run_quiet_t("systemctl --user disable " + unit)) { err = "systemctl --user disable не сработал"; return false; }
+      if (!run_quiet_t("systemctl --user disable " + unit)) { err = T("systemctl --user disable не сработал", "systemctl --user disable failed", "systemctl --user disable 失败"); return false; }
     }
     return true;
   }
   if (i == 1) {
     if (!run_quiet("command -v pkexec")) {
-      err = "нужен pkexec (PolicyKit) для системного автозапуска";
+      err = T("нужен pkexec (PolicyKit) для системного автозапуска", "pkexec (PolicyKit) is required for system autostart", "系统自启动需要 pkexec (PolicyKit)");
       return false;
     }
     if (enable) {
       string dir = home_dir() + "/.cache/c-dshnc-gui";
       mkdirs(dir);
       string tmp = dir + "/c-dshnc.service";
-      if (!write_file_mode(tmp, systemd_unit_text(), 0600)) { err = "не удалось записать временный юнит"; return false; }
+      if (!write_file_mode(tmp, systemd_unit_text(), 0600)) { err = T("не удалось записать временный юнит", "cannot write the temporary unit", "无法写入临时 unit"); return false; }
       string cmd = "pkexec sh -c 'install -m 0644 \"$1\" /etc/systemd/system/c-dshnc.service && "
                    "systemctl daemon-reload && systemctl enable c-dshnc.service' sh '" + tmp + "' >/dev/null 2>&1";
       if (system(cmd.c_str()) != 0) {
-        err = "системный юнит не включён (нужен root/polkit)";
+        err = T("системный юнит не включён (нужен root/polkit)", "system unit not enabled (root/polkit required)", "系统 unit 未启用（需要 root/polkit）");
         return false;
       }
     } else {
       if (system("pkexec systemctl disable c-dshnc.service >/dev/null 2>&1") != 0) {
-        err = "не удалось выключить системный юнит";
+        err = T("не удалось выключить системный юнит", "cannot disable the system unit", "无法停用系统 unit");
         return false;
       }
     }
@@ -815,13 +929,13 @@ static bool autostart_kind_apply(int i, bool enable, string &err) {
                     "Exec=" + node_bin_path() + "\n"
                     "Terminal=false\n"
                     "OnlyShowIn=" + desktop + ";\n";
-      if (!write_file_mode(path, text, 0600)) { err = "не удалось записать " + path; return false; }
+      if (!write_file_mode(path, text, 0600)) { err = string(T("не удалось записать ", "cannot write ", "无法写入 ")) + path; return false; }
     } else {
       remove(path.c_str());
     }
     return true;
   }
-  err = "неизвестный способ автозапуска";
+  err = T("неизвестный способ автозапуска", "unknown autostart method", "未知的自启动方式");
   return false;
 }
 #elif defined(__APPLE__)
@@ -848,9 +962,9 @@ static bool autostart_kind_apply(int, bool enable, string &err) {
       "  <key>RunAtLoad</key><true/>\n"
       "  <key>KeepAlive</key><true/>\n"
       "</dict></plist>\n";
-    if (!write_file_mode(path, text, 0600)) { err = "не удалось записать " + path; return false; }
+    if (!write_file_mode(path, text, 0600)) { err = string(T("не удалось записать ", "cannot write ", "无法写入 ")) + path; return false; }
     if (system(("launchctl bootstrap gui/$(id -u) '" + path + "' >/dev/null 2>&1").c_str()) != 0) {
-      err = "launchctl bootstrap не сработал";
+      err = T("launchctl bootstrap не сработал", "launchctl bootstrap failed", "launchctl bootstrap 失败");
       return false;
     }
   } else {
@@ -874,7 +988,7 @@ static bool autostart_kind_enabled(int) {
 static bool autostart_kind_apply(int, bool enable, string &err) {
   HKEY k;
   if (RegCreateKeyExA(HKEY_CURRENT_USER, kWinRunKey, 0, NULL, 0, KEY_SET_VALUE, NULL, &k, NULL) != ERROR_SUCCESS) {
-    err = "не удалось открыть ключ автозапуска Windows";
+    err = T("не удалось открыть ключ автозапуска Windows", "cannot open the Windows autostart key", "无法打开 Windows 自启动键");
     return false;
   }
   bool ok;
@@ -885,7 +999,7 @@ static bool autostart_kind_apply(int, bool enable, string &err) {
     ok = RegDeleteValueA(k, kWinValue) == ERROR_SUCCESS;
   }
   RegCloseKey(k);
-  if (!ok) err = "не удалось изменить ключ автозапуска";
+  if (!ok) err = T("не удалось изменить ключ автозапуска", "cannot change the autostart key", "无法修改自启动键");
   return ok;
 }
 #endif
@@ -901,7 +1015,7 @@ static void update_autostart_label(bool initial) {
   if (g_ui.autostart) g_ui.autostart->value(active >= 0 ? 1 : 0);
   if (g_ui.autostart_info) {
     int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
-    string info = autostart_kind_info(sel) + " · " + (active >= 0 ? "включён" : "выключен");
+    string info = autostart_kind_info(sel) + " · " + (active >= 0 ? T("включён", "enabled", "已启用") : T("выключен", "disabled", "已禁用"));
     g_ui.autostart_info->value(info.c_str());
   }
 }
@@ -1040,7 +1154,7 @@ static void approve_timer(void *ud) {
   c->remaining--;
   char buf[64];
   if (c->countdown) {
-    snprintf(buf, sizeof(buf), "осталось %d с", c->remaining);
+    snprintf(buf, sizeof(buf), T("осталось %d с", "%d s left", "剩余 %d 秒"), c->remaining);
     c->countdown->copy_label(buf);
   }
   Fl::repeat_timeout(1.0, approve_timer, ud);
@@ -1062,12 +1176,21 @@ static void approve_close_cb(Fl_Widget *, void *ud) { approve_done((ApproveCtx *
 static void cb_remember_session(Fl_Widget *w, void *) {
   Fl_Check_Button *chk = (Fl_Check_Button *)w;
   if (!chk->value()) return;
-  string msg = "Вы уверены, что на все последующие запросы повышения уровня доступа\n"
-               "будет автоматически проставлен утвердительный ответ?\n\n"
-               "Отменить выбор можно будет, запустив c-dshnc-gui во вкладке «Подтверждения»,\n"
-               "либо удалив файл " + approvals_file_path() + ".";
+  string msg = string(T(
+      "Вы уверены, что на все последующие запросы повышения уровня доступа\n"
+      "будет автоматически проставлен утвердительный ответ?\n\n"
+      "Отменить выбор можно будет, запустив c-dshnc-gui во вкладке «Подтверждения»,\n"
+      "либо удалив файл ",
+      "Are you sure that all future requests for higher access will be\n"
+      "answered yes automatically?\n\n"
+      "You can undo it by opening c-dshnc-gui, tab “Approvals”,\n"
+      "or by deleting the file ",
+      "你确定以后所有提升访问级别的请求都会\n"
+      "自动回答“允许”吗？\n\n"
+      "可以运行 c-dshnc-gui，在“已保存的批准”页取消，\n"
+      "或者删除文件 ")) + approvals_file_path() + ".";
   // fl_choice lays out its buttons right-to-left: b0 is the rightmost one.
-  int r = fl_choice(msg.c_str(), "Нет", "Да", NULL);
+  int r = fl_choice(msg.c_str(), T("Нет", "No", "否"), T("Да", "Yes", "是"), NULL);
   if (r != 1) chk->value(0);
 }
 
@@ -1079,7 +1202,7 @@ static void cb_session_suffix(Fl_Widget *, void *ud) {
 }
 
 static int run_approve_dialog(const string &payload, int ttl_override) {
-  string prompt, details, title = "Запрос разрешения", mode, id, session, for_name, about;
+  string prompt, details, title = T("Запрос разрешения", "Approval request", "批准请求"), mode, id, session, for_name, about;
   string hidden_session, hidden_turn, hidden_title;
   int for_node = 0;
   bool have_json = false;
@@ -1104,7 +1227,7 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
         if (q) {
           const char *rc = json_str(json_obj_get(q, "rootCallId"), "");
           const char *ci = json_str(json_obj_get(q, "callId"), "");
-          if (*rc || *ci) details += sfmt("вопрос: %s / %s\n", rc, ci);
+          if (*rc || *ci) details += sfmt(T("вопрос: %s / %s\n", "question: %s / %s\n", "问题：%s / %s\n"), rc, ci);
         }
         jval_t *h = json_obj_get(v, "hidden");
         if (h && h->type == J_OBJ) {
@@ -1119,20 +1242,20 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
     }
   }
   if (!have_json) prompt = payload;
-  if (prompt.empty()) prompt = "(текст запроса не задан)";
-  details += sfmt("режим: %s\n", mode.empty() ? "?" : mode.c_str());
+  if (prompt.empty()) prompt = T("(текст запроса не задан)", "(no request text)", "（未提供请求文本）");
+  details += sfmt(T("режим: %s\n", "mode: %s\n", "模式：%s\n"), mode.empty() ? "?" : mode.c_str());
   if (!id.empty()) details += sfmt("id: %s\n", id.c_str());
   string sess_key_src = hidden_session.empty() ? session : hidden_session;
   if (!sess_key_src.empty()) {
-    if (!hidden_title.empty()) details += sfmt("сессия: %s (%s)\n", hidden_title.c_str(), sess_key_src.c_str());
-    else details += sfmt("сессия: %s\n", sess_key_src.c_str());
+    if (!hidden_title.empty()) details += sfmt(T("сессия: %s (%s)\n", "session: %s (%s)\n", "会话：%s (%s)\n"), hidden_title.c_str(), sess_key_src.c_str());
+    else details += sfmt(T("сессия: %s\n", "session: %s\n", "会话：%s\n"), sess_key_src.c_str());
   }
-  if (!hidden_turn.empty()) details += sfmt("ход: %s\n", hidden_turn.c_str());
-  if (!for_name.empty() && for_node) details += sfmt("для: %s (node %d)\n", for_name.c_str(), for_node);
-  else if (!for_name.empty()) details += sfmt("для: %s\n", for_name.c_str());
-  else if (for_node) details += sfmt("для: node %d\n", for_node);
-  if (!about.empty()) details += sfmt("о: %s\n", about.c_str());
-  if (details.empty()) details = "дополнительных данных нет";
+  if (!hidden_turn.empty()) details += sfmt(T("ход: %s\n", "turn: %s\n", "回合：%s\n"), hidden_turn.c_str());
+  if (!for_name.empty() && for_node) details += sfmt(T("для: %s (node %d)\n", "for: %s (node %d)\n", "对象：%s (节点 %d)\n"), for_name.c_str(), for_node);
+  else if (!for_name.empty()) details += sfmt(T("для: %s\n", "for: %s\n", "对象：%s\n"), for_name.c_str());
+  else if (for_node) details += sfmt(T("для: node %d\n", "for: node %d\n", "对象：节点 %d\n"), for_node);
+  if (!about.empty()) details += sfmt(T("о: %s\n", "about: %s\n", "关于：%s\n"), about.c_str());
+  if (details.empty()) details = T("дополнительных данных нет", "no additional data", "无附加数据");
 
   int ttl = ttl_override;
   if (ttl <= 0) {
@@ -1163,7 +1286,7 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   ctx.win = &win;
   win.callback(approve_close_cb, &ctx);
 
-  Fl_Box head(20, 16, W - 40, 32, "Запрос разрешения");
+  Fl_Box head(20, 16, W - 40, 32, T("Запрос разрешения", "Approval request", "批准请求"));
   head.labelfont(FL_BOLD);
   head.labelsize(20);
   head.align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
@@ -1176,7 +1299,7 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   qview.buffer(qbuf);
   qview.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  Fl_Box dlbl(20, 212, W - 40, 20, "Детали");
+  Fl_Box dlbl(20, 212, W - 40, 20, T("Детали", "Details", "详情"));
   dlbl.labelsize(12);
   dlbl.align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
 
@@ -1184,14 +1307,16 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   dview.buffer(dbuf);
   dview.wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  Fl_Check_Button chk_session(20, 372, 170, 24, "Запомнить решение");
+  const char *rem_prefix = T("Запомнить решение", "Remember decision", "记住决定");
+  const char *rem_suffix = T("для сессии", "for session", "本会话");
+  Fl_Check_Button chk_session(20, 372, 170, 24, rem_prefix);
   fl_font(FL_HELVETICA, FL_NORMAL_SIZE);
-  int prefix_w = (int)fl_width("Запомнить решение");
-  Fl_Box sess_suffix(20 + 22 + prefix_w, 372, 240, 24, "для сессии");
+  int prefix_w = (int)fl_width(rem_prefix);
+  Fl_Box sess_suffix(20 + 22 + prefix_w, 372, 240, 24, rem_suffix);
   sess_suffix.labelfont(FL_BOLD);
   sess_suffix.align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
   sess_suffix.callback(cb_session_suffix, &chk_session);
-  Fl_Check_Button chk_turn(20, 398, 460, 24, "Запомнить решение для текущего хода");
+  Fl_Check_Button chk_turn(20, 398, 460, 24, T("Запомнить решение для текущего хода", "Remember decision for the current turn", "记住本回合的决定"));
   ctx.chk_session = &chk_session;
   ctx.chk_turn = &chk_turn;
   chk_session.callback(cb_remember_session, NULL);
@@ -1202,12 +1327,12 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
   ctx.countdown = &countdown;
   if (ttl > 0) {
     char buf[64];
-    snprintf(buf, sizeof(buf), "осталось %d с", ttl);
+    snprintf(buf, sizeof(buf), T("осталось %d с", "%d s left", "剩余 %d 秒"), ttl);
     countdown.copy_label(buf);
   }
 
-  Fl_Button deny(20, 466, 130, 36, "Отклонить");
-  Fl_Button allow(W - 170, 466, 150, 36, "Разрешить");
+  Fl_Button deny(20, 466, 130, 36, T("Отклонить", "Deny", "拒绝"));
+  Fl_Button allow(W - 170, 466, 150, 36, T("Разрешить", "Allow", "允许"));
   allow.callback(approve_allow_cb, &ctx);
   deny.callback(approve_deny_cb, &ctx);
   allow.shortcut(FL_Enter);
@@ -1231,9 +1356,7 @@ static int run_approve_dialog(const string &payload, int ttl_override) {
 /* ── settings: read into widgets and save back ───────────────────────── */
 
 static const char *kModeVals[] = { "ro", "rw", "full" };
-static const char *kModeLabels[] = { "только чтение", "чтение и запись", "полный доступ" };
 static const char *kApproverVals[] = { "none", "local", "server", "dsh-node" };
-static const char *kApproverLabels[] = { "нет", "локально", "через DSH", "на другом узле" };
 
 static void choice_set_values(Fl_Choice *c, const char **vals, int count, const char *current) {
   if (!c) return;
@@ -1261,30 +1384,30 @@ static void approvals_refresh_ui() {
 
 static void cb_approvals_refresh(Fl_Widget *, void *) {
   approvals_refresh_ui();
-  gui_log("список сохранённых подтверждений обновлён");
+  gui_log(T("список сохранённых подтверждений обновлён", "saved approvals list refreshed", "已刷新保存的批准列表"));
 }
 
 static void cb_approvals_remove(Fl_Widget *, void *) {
   if (!g_ui.approvals) return;
   int v = g_ui.approvals->value();
-  if (v < 1) { gui_log("выберите запись для удаления"); return; }
+  if (v < 1) { gui_log(T("выберите запись для удаления", "select an entry to delete", "请选择要删除的条目")); return; }
   vector<string> list = approvals_load();
   if ((size_t)v > list.size()) { approvals_refresh_ui(); return; }
   string key = list[(size_t)v - 1];
   list.erase(list.begin() + (v - 1));
-  if (!approvals_write(list)) { gui_log("не удалось записать файл сохранённых подтверждений"); return; }
+  if (!approvals_write(list)) { gui_log(T("не удалось записать файл сохранённых подтверждений", "cannot write the saved approvals file", "无法写入保存的批准文件")); return; }
   approvals_refresh_ui();
-  gui_log("подтверждение удалено: " + key);
+  gui_log(string(T("подтверждение удалено: ", "approval removed: ", "已删除批准：")) + key);
 }
 
 static void cb_approvals_clear(Fl_Widget *, void *) {
-  if (!approvals_write({})) { gui_log("не удалось очистить файл сохранённых подтверждений"); return; }
+  if (!approvals_write({})) { gui_log(T("не удалось очистить файл сохранённых подтверждений", "cannot clear the saved approvals file", "无法清空保存的批准文件")); return; }
   approvals_refresh_ui();
-  gui_log("все сохранённые подтверждения удалены");
+  gui_log(T("все сохранённые подтверждения удалены", "all saved approvals removed", "已清空所有保存的批准"));
 }
 
 static void update_token_state() {
-  if (g_ui.token_state) g_ui.token_state->value(g_cfg.token[0] ? "сохранён" : "отсутствует");
+  if (g_ui.token_state) g_ui.token_state->value(g_cfg.token[0] ? T("сохранён", "saved", "已保存") : T("отсутствует", "absent", "缺失"));
 }
 
 static const char *kExtPresetCmds[] = {
@@ -1309,7 +1432,7 @@ static void cb_ext_preset(Fl_Widget *, void *) {
   if (!g_ui.ext_cmd) return;
   if (v >= 1 && v < (int)(sizeof(kExtPresetCmds) / sizeof(kExtPresetCmds[0])) && kExtPresetCmds[v]) {
     g_ui.ext_cmd->value(kExtPresetCmds[v]);
-    gui_log(string("пример команды подставлен: ") + g_ui.ext_presets->text(v));
+    gui_log(string(T("пример команды подставлен: ", "example command inserted: ", "已填入示例命令：")) + g_ui.ext_presets->text(v));
   }
   if (g_ui.ext_presets) g_ui.ext_presets->value(0);
 }
@@ -1317,7 +1440,7 @@ static void cb_ext_preset(Fl_Widget *, void *) {
 static void fill_settings() {
   g_ui.name->value(g_cfg.name);
   g_ui.server->value(g_cfg.server);
-  g_ui.id->value(g_cfg.id[0] ? g_cfg.id : "(не задан)");
+  g_ui.id->value(g_cfg.id[0] ? g_cfg.id : T("(не задан)", "(not set)", "（未设置）"));
   if (g_ui.aliases) {
     string joined;
     for (int i = 0; i < g_cfg.alias_count; i++) {
@@ -1368,7 +1491,7 @@ static bool save_settings() {
 
   int amode = g_ui.approval_mode->value();
   if (amode == 1 && (!g_ui.ext_cmd->value() || !*g_ui.ext_cmd->value())) {
-    gui_log("ошибка: выберите внешнюю команду для диалога подтверждения");
+    gui_log(T("ошибка: выберите внешнюю команду для диалога подтверждения", "error: enter an external command for the approval dialog", "错误：请为批准对话框指定外部命令"));
     return false;
   }
 
@@ -1387,7 +1510,7 @@ static bool save_settings() {
   }
   if (tok.empty() && !embedded.empty()) { tok = embedded; token_from_link = true; }
   if (srv.empty()) {
-    gui_log("ошибка: сервер не задан");
+    gui_log(T("ошибка: сервер не задан", "error: server is not set", "错误：未设置服务器"));
     return false;
   }
   bool server_changed = strcmp(srv.c_str(), g_cfg.server) != 0;
@@ -1446,27 +1569,27 @@ static bool save_settings() {
   size_t slash = dir.find_last_of("/\\");
   if (slash != string::npos) mkdirs(dir.substr(0, slash));
   if (!write_file_mode(g_cfg.config_path, join_lines(lines), 0600)) {
-    gui_log("не удалось записать config.yaml");
+    gui_log(T("не удалось записать config.yaml", "cannot write config.yaml", "无法写入 config.yaml"));
     return false;
   }
   if (!tok.empty()) {
     string cerr;
     if (!write_credentials_token(srv, tok, cerr)) {
-      gui_log("не удалось сохранить токен: " + cerr);
+      gui_log(string(T("не удалось сохранить токен: ", "cannot save the token: ", "无法保存令牌：")) + cerr);
       return false;
     }
   }
   char err[512] = "";
   if (config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                   g_config_file.empty() ? NULL : g_config_file.c_str(), err, sizeof(err)) != 0) {
-    gui_log(sfmt("конфиг сохранён, но не читается: %s", err));
+    gui_log(sfmt(T("конфиг сохранён, но не читается: %s", "config saved but cannot be read: %s", "配置已保存但无法读取：%s"), err));
     return false;
   }
   fill_settings();
   if (!tok.empty()) {
-    gui_log(token_from_link ? "токен извлечён из ссылки и сохранён" : "токен сохранён");
+    gui_log(token_from_link ? T("токен извлечён из ссылки и сохранён", "token extracted from the link and saved", "已从链接提取并保存令牌") : T("токен сохранён", "token saved", "令牌已保存"));
   } else if (server_changed) {
-    gui_log("сервер изменён, токен для него не задан — демон начнёт подключение/enrollment");
+    gui_log(T("сервер изменён, токен для него не задан — демон начнёт подключение/enrollment", "server changed, no token for it — the daemon will start connecting/enrollment", "服务器已更改且未提供令牌——守护进程将开始连接/注册"));
   }
   return true;
 }
@@ -1475,7 +1598,7 @@ static bool save_settings() {
 
 static void cb_save(Fl_Widget *, void *) {
   if (!save_settings()) return;
-  gui_log("конфигурация сохранена");
+  gui_log(T("конфигурация сохранена", "configuration saved", "配置已保存"));
 }
 
 static void cb_save_restart(Fl_Widget *, void *) {
@@ -1484,9 +1607,9 @@ static void cb_save_restart(Fl_Widget *, void *) {
   string ans, err;
   string body = "{\"id\":1,\"method\":\"restart\",\"params\":{}}";
   if (ctl_request("POST", "/rpc", body, &st, ans, err) && st == 200) {
-    gui_log("конфигурация сохранена, перезапуск запрошен");
+    gui_log(T("конфигурация сохранена, перезапуск запрошен", "configuration saved, restart requested", "配置已保存，已请求重启"));
   } else {
-    gui_log("конфигурация сохранена, но демон не ответил на restart");
+    gui_log(T("конфигурация сохранена, но демон не ответил на restart", "configuration saved, but the daemon did not answer restart", "配置已保存，但守护进程未响应 restart"));
   }
 }
 
@@ -1494,17 +1617,17 @@ static void cb_reload(Fl_Widget *, void *) {
   char err[512] = "";
   if (config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                   g_config_file.empty() ? NULL : g_config_file.c_str(), err, sizeof(err)) != 0) {
-    set_msg(sfmt("ошибка конфига: %s", err));
+    set_msg(sfmt(T("ошибка конфига: %s", "config error: %s", "配置错误：%s"), err));
     return;
   }
   fill_settings();
-  gui_log("конфигурация перечитана");
+  gui_log(T("конфигурация перечитана", "configuration reloaded", "配置已重新读取"));
 }
 
 static void cb_refresh(Fl_Widget *, void *) { refresh_status_label(); }
 
 static void cb_add_root(Fl_Widget *, void *) {
-  Fl_File_Chooser *fc = new Fl_File_Chooser(".", "*", Fl_File_Chooser::DIRECTORY, "Выберите каталог");
+  Fl_File_Chooser *fc = new Fl_File_Chooser(".", "*", Fl_File_Chooser::DIRECTORY, T("Выберите каталог", "Choose a directory", "选择目录"));
   fc->show();
   while (fc->shown()) Fl::wait();
   if (fc->value()) add_root_path(fc->value());
@@ -1535,13 +1658,13 @@ static void cb_browse_arena(Fl_Widget *, void *) {
 }
 
 static void cb_token(Fl_Widget *, void *) {
-  Fl_Window w(420, 120, "Новый токен");
-  Fl_Input *url = new Fl_Input(150, 14, 250, 26, "сервер");
+  Fl_Window w(420, 120, T("Новый токен", "New token", "新令牌"));
+  Fl_Input *url = new Fl_Input(150, 14, 250, 26, T("сервер", "server", "服务器"));
   url->value(g_cfg.server);
   url->deactivate();
-  Fl_Secret_Input *tok = new Fl_Secret_Input(150, 48, 250, 26, "токен");
+  Fl_Secret_Input *tok = new Fl_Secret_Input(150, 48, 250, 26, T("токен", "token", "令牌"));
   Fl_Button *ok = new Fl_Button(150, 82, 90, 26, "OK");
-  Fl_Button *cancel = new Fl_Button(250, 82, 90, 26, "Отмена");
+  Fl_Button *cancel = new Fl_Button(250, 82, 90, 26, T("Отмена", "Cancel", "取消"));
   w.end();
   w.set_modal();
   w.show();
@@ -1554,9 +1677,9 @@ static void cb_token(Fl_Widget *, void *) {
       if (write_credentials_token(g_cfg.server, t, err)) {
         config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                     g_config_file.empty() ? NULL : g_config_file.c_str(), NULL, 0);
-        set_msg("токен сохранён; перезапустите сервис");
+        set_msg(T("токен сохранён; перезапустите сервис", "token saved; restart the service", "令牌已保存；请重启服务"));
       } else {
-        set_msg("не удалось записать токен");
+        set_msg(T("не удалось записать токен", "cannot write the token", "无法写入令牌"));
       }
     }
     ww->hide();
@@ -1583,11 +1706,20 @@ static string make_uuid() {
 }
 
 static void cb_change_id(Fl_Widget *, void *) {
-  int choice = fl_choice("Сменить ID узла?\n\nID — это идентификатор узла при первичном подключении.\n"
-                         "После смены текущая привязка/токен перестанет действовать: нужно заново\n"
-                         "выполнить c-dshnc connect (pair/enroll) и перезапустить сервис.\n"
-                         "Старый узел на сервере останется.",
-                         "Отмена", "Сменить ID", NULL);
+  int choice = fl_choice(
+      T("Сменить ID узла?\n\nID — это идентификатор узла при первичном подключении.\n"
+        "После смены текущая привязка/токен перестанет действовать: нужно заново\n"
+        "выполнить c-dshnc connect (pair/enroll) и перезапустить сервис.\n"
+        "Старый узел на сервере останется.",
+        "Change the node ID?\n\nThe ID identifies the node on first connection.\n"
+        "After changing it the current binding/token stops working: run\n"
+        "c-dshnc connect (pair/enroll) again and restart the service.\n"
+        "The old node stays on the server.",
+        "更改节点 ID？\n\nID 是节点首次连接时的标识。\n"
+        "更改后当前的绑定/令牌将失效：需要重新运行\n"
+        "c-dshnc connect (pair/enroll) 并重启服务。\n"
+        "服务器上的旧节点会保留。"),
+      T("Отмена", "Cancel", "取消"), T("Сменить ID", "Change ID", "更改 ID"), NULL);
   if (choice != 1) return;
   string uuid = make_uuid();
   string text;
@@ -1596,13 +1728,13 @@ static void cb_change_id(Fl_Widget *, void *) {
   while (!lines.empty() && lines.back().empty()) lines.pop_back();
   yaml_set_scalar(lines, "id", yaml_quote(uuid));
   if (!write_file_mode(g_cfg.config_path, join_lines(lines), 0600)) {
-    set_msg("не удалось записать config.yaml");
+    set_msg(T("не удалось записать config.yaml", "cannot write config.yaml", "无法写入 config.yaml"));
     return;
   }
   g_cfg.id[0] = '\0';
   snprintf(g_cfg.id, sizeof(g_cfg.id), "%s", uuid.c_str());
   g_ui.id->value(g_cfg.id);
-  set_msg("сгенерирован новый ID; выполните c-dshnc connect и перезапуск");
+  set_msg(T("сгенерирован новый ID; выполните c-dshnc connect и перезапуск", "new ID generated; run c-dshnc connect and restart the service", "已生成新 ID；请运行 c-dshnc connect 并重启服务"));
 }
 
 #ifndef _WIN32
@@ -1627,14 +1759,14 @@ static void autostart_wait(void *) {
   g_as_pid = 0;
   stop_busy();
   if (r < 0) {
-    gui_log("автозапуск: ошибка ожидания");
+    gui_log(T("автозапуск: ошибка ожидания", "autostart: wait failed", "自启动：等待失败"));
   } else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && buf[0] == 'O') {
-    gui_log(g_as_want ? string("автозапуск включён: ") + autostart_label(g_as_sel)
-                      : string("автозапуск выключен"));
+    gui_log(g_as_want ? string(T("автозапуск включён: ", "autostart enabled: ", "自启动已启用：")) + autostart_label(g_as_sel)
+                      : string(T("автозапуск выключен", "autostart disabled", "自启动已禁用")));
   } else if (buf[0] == 'E' && buf[1] == ':') {
-    gui_log(string("автозапуск: ") + (buf + 2));
+    gui_log(string(T("автозапуск: ", "autostart: ", "自启动：")) + (buf + 2));
   } else {
-    gui_log("автозапуск: не удалось применить");
+    gui_log(T("автозапуск: не удалось применить", "autostart: failed to apply", "自启动：应用失败"));
   }
   update_autostart_label(false);
 }
@@ -1645,22 +1777,22 @@ static void cb_autostart(Fl_Widget *, void *) {
   bool want = g_ui.autostart && g_ui.autostart->value() != 0;
   int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
 #ifdef _WIN32
-  start_busy("применяю автозапуск");
+  start_busy(T("применяю автозапуск", "applying autostart", "正在应用自启动"));
   string err;
   bool ok = apply_autostart_sync(want, sel, err);
   stop_busy();
-  if (!ok) gui_log("автозапуск: " + err);
-  else gui_log(want ? string("автозапуск включён: ") + autostart_label(sel) : "автозапуск выключен");
+  if (!ok) gui_log(string(T("автозапуск: ", "autostart: ", "自启动：")) + err);
+  else gui_log(want ? string(T("автозапуск включён: ", "autostart enabled: ", "自启动已启用：")) + autostart_label(sel) : T("автозапуск выключен", "autostart disabled", "自启动已禁用"));
   update_autostart_label(false);
 #else
   int fds[2];
-  if (pipe(fds) != 0) { gui_log("автозапуск: не удалось создать pipe"); return; }
+  if (pipe(fds) != 0) { gui_log(T("автозапуск: не удалось создать pipe", "autostart: cannot create pipe", "自启动：无法创建管道")); return; }
   pid_t pid = fork();
   if (pid == 0) {
     close(fds[0]);
     string err;
     bool ok = apply_autostart_sync(want, sel, err);
-    string msg = ok ? string("O") : (string("E:") + (err.empty() ? "ошибка" : err));
+    string msg = ok ? string("O") : (string("E:") + (err.empty() ? T("ошибка", "error", "错误") : err));
     ssize_t w = write(fds[1], msg.data(), msg.size());
     (void)w;
     close(fds[1]);
@@ -1668,7 +1800,7 @@ static void cb_autostart(Fl_Widget *, void *) {
   }
   if (pid < 0) {
     close(fds[0]); close(fds[1]);
-    gui_log("автозапуск: не удалось запустить операцию");
+    gui_log(T("автозапуск: не удалось запустить операцию", "autostart: cannot start the operation", "自启动：无法启动操作"));
     return;
   }
   close(fds[1]);
@@ -1676,7 +1808,7 @@ static void cb_autostart(Fl_Widget *, void *) {
   g_as_fd = fds[0];
   g_as_want = want;
   g_as_sel = sel;
-  start_busy("применяю автозапуск");
+  start_busy(T("применяю автозапуск", "applying autostart", "正在应用自启动"));
   Fl::add_timeout(0.15, autostart_wait, NULL);
 #endif
 }
@@ -1705,13 +1837,33 @@ static int split_cmd_args(const string &tmpl, vector<string> &out) {
   return (int)out.size();
 }
 
-static const char *kSampleApprovePayload =
-  "{\"text\":\"Узел просит разрешить команду:\\n  rm -rf /tmp/x\\n\\nМодель хочет изменить файлы вне разрешённых каталогов.\","
-  "\"mode\":\"full\",\"id\":\"42\",\"session\":\"session-123\","
-  "\"question\":{\"rootCallId\":\"r1\",\"callId\":\"c1\"},"
-  "\"hidden\":{\"session\":\"session-123\",\"sessionTitle\":\"Демо\",\"turn\":\"1\","
-  "\"callId\":\"c1\",\"node\":{\"id\":5,\"name\":\"nbw\"},\"mode\":\"full\"},"
-  "\"for\":{\"node\":5,\"name\":\"nbw\"},\"about\":\"other\"}";
+static string json_escape(const string &in) {
+  string out;
+  for (char ch : in) {
+    if (ch == '\\') out += "\\\\";
+    else if (ch == '"') out += "\\\"";
+    else if (ch == '\n') out += "\\n";
+    else if (ch == '\r') out += "\\r";
+    else out.push_back(ch);
+  }
+  return out;
+}
+
+static string sample_prompt() {
+  return string(T("Узел просит разрешить команду:\n  rm -rf /tmp/x\n\nМодель хочет изменить файлы вне разрешённых каталогов.",
+                  "The node asks to allow the command:\n  rm -rf /tmp/x\n\nThe model wants to change files outside the allowed directories.",
+                  "节点请求允许执行命令：\n  rm -rf /tmp/x\n\n模型想要修改允许目录之外的文件。"));
+}
+
+static string sample_payload() {
+  string p = json_escape(sample_prompt());
+  string ti = json_escape(T("Демо", "Demo", "演示"));
+  return "{\"text\":\"" + p + "\",\"mode\":\"full\",\"id\":\"42\",\"session\":\"session-123\","
+         "\"question\":{\"rootCallId\":\"r1\",\"callId\":\"c1\"},"
+         "\"hidden\":{\"session\":\"session-123\",\"sessionTitle\":\"" + ti + "\",\"turn\":\"1\","
+         "\"callId\":\"c1\",\"node\":{\"id\":5,\"name\":\"nbw\"},\"mode\":\"full\"},"
+         "\"for\":{\"node\":5,\"name\":\"nbw\"},\"about\":\"other\"}";
+}
 
 #ifndef _WIN32
 static pid_t g_ext_pid = 0;
@@ -1722,31 +1874,31 @@ static void ext_timer(void *) {
   pid_t r = waitpid(g_ext_pid, &st, WNOHANG);
   if (r == 0) { Fl::repeat_timeout(0.2, ext_timer, NULL); return; }
   g_ext_pid = 0;
-  if (r < 0) set_msg("внешняя команда: ошибка ожидания");
-  else if (WIFEXITED(st)) set_msg(sfmt("внешняя команда: код выхода %d", WEXITSTATUS(st)));
-  else if (WIFSIGNALED(st)) set_msg(sfmt("внешняя команда: сигнал %d", WTERMSIG(st)));
+  if (r < 0) set_msg(T("внешняя команда: ошибка ожидания", "external command: wait failed", "外部命令：等待失败"));
+  else if (WIFEXITED(st)) set_msg(sfmt(T("внешняя команда: код выхода %d", "external command: exit code %d", "外部命令：退出码 %d"), WEXITSTATUS(st)));
+  else if (WIFSIGNALED(st)) set_msg(sfmt(T("внешняя команда: сигнал %d", "external command: signal %d", "外部命令：信号 %d"), WTERMSIG(st)));
 }
 #endif
 
 static void cb_test_external(Fl_Widget *, void *) {
   string tmpl = g_ui.ext_cmd->value() ? g_ui.ext_cmd->value() : "";
-  if (tmpl.empty()) { set_msg("внешняя команда не задана"); return; }
+  if (tmpl.empty()) { set_msg(T("внешняя команда не задана", "external command is not set", "未指定外部命令")); return; }
   vector<string> args;
-  if (split_cmd_args(tmpl, args) == 0) { set_msg("внешняя команда пустая"); return; }
+  if (split_cmd_args(tmpl, args) == 0) { set_msg(T("внешняя команда пустая", "external command is empty", "外部命令为空")); return; }
   bool has_ph = tmpl.find("%s") != string::npos;
-  string prompt = "Узел просит разрешить команду:\n  rm -rf /tmp/x\n\nМодель хочет изменить файлы вне разрешённых каталогов.\n";
+  string prompt = sample_prompt() + "\n";
   if (has_ph) {
     for (string &a : args) {
       size_t pos;
       while ((pos = a.find("%s")) != string::npos) a.replace(pos, 2, prompt);
     }
   }
-  string input = has_ph ? string(kSampleApprovePayload) : prompt;
+  string input = has_ph ? sample_payload() : prompt;
 #ifdef _WIN32
-  set_msg("проверка внешней команды пока не поддержана на Windows");
+  set_msg(T("проверка внешней команды пока не поддержана на Windows", "external command test is not supported on Windows yet", "Windows 暂不支持测试外部命令"));
 #else
   int fds[2];
-  if (pipe(fds) != 0) { set_msg("не удалось создать pipe"); return; }
+  if (pipe(fds) != 0) { set_msg(T("не удалось создать pipe", "cannot create pipe", "无法创建管道")); return; }
   vector<char *> cargv;
   cargv.reserve(args.size() + 1);
   for (string &a : args) cargv.push_back(const_cast<char *>(a.c_str()));
@@ -1754,7 +1906,7 @@ static void cb_test_external(Fl_Widget *, void *) {
   pid_t pid = fork();
   if (pid < 0) {
     close(fds[0]); close(fds[1]);
-    set_msg("не удалось запустить внешнюю команду");
+    set_msg(T("не удалось запустить внешнюю команду", "cannot start the external command", "无法启动外部命令"));
     return;
   }
   if (pid == 0) {
@@ -1769,7 +1921,7 @@ static void cb_test_external(Fl_Widget *, void *) {
   (void)wr;
   close(fds[1]);
   g_ext_pid = pid;
-  set_msg("внешняя команда запущена…");
+  set_msg(T("внешняя команда запущена…", "external command started…", "外部命令已启动…"));
   Fl::add_timeout(0.2, ext_timer, NULL);
 #endif
 }
@@ -1777,17 +1929,19 @@ static void cb_test_external(Fl_Widget *, void *) {
 static void cb_demo_approve(Fl_Widget *, void *) {
   int ttl = atoi(g_ui.ttl->value());
   if (ttl <= 0) ttl = 30;
-  gui_log("открываю встроенный диалог (проверка)");
-  int d = run_approve_dialog(kSampleApprovePayload, ttl);
+  gui_log(T("открываю встроенный диалог (проверка)", "opening the built-in dialog (test)", "正在打开内置对话框（测试）"));
+  string payload = sample_payload();
+  int d = run_approve_dialog(payload, ttl);
   approvals_refresh_ui();
-  gui_log(d == 0 ? "проверка: разрешено" : "проверка: отклонено/таймаут");
+  gui_log(d == 0 ? T("проверка: разрешено", "test: allowed", "测试：已允许")
+                 : T("проверка: отклонено/таймаут", "test: denied/timeout", "测试：已拒绝/超时"));
 }
 
 static void cb_test_dialog(Fl_Widget *, void *) {
   int mode = g_ui.approval_mode ? g_ui.approval_mode->value() : 0;
   if (mode == 0) cb_demo_approve(NULL, NULL);
   else if (mode == 1) cb_test_external(NULL, NULL);
-  else gui_log("диалог подтверждения отключён — проверять нечего");
+  else gui_log(T("диалог подтверждения отключён — проверять нечего", "approval dialog is disabled — nothing to test", "批准对话框已禁用——无需测试"));
 }
 
 static void cb_approval_mode(Fl_Widget *, void *) {
@@ -1809,7 +1963,7 @@ static Fl_Button *g_token_btn = NULL;
 
 static void build_ui() {
   int W = 900, H = 630;
-  Fl_Window *win = new Fl_Window(W, H, "c-dshnc — настройки");
+  Fl_Window *win = new Fl_Window(W, H, T("c-dshnc — настройки", "c-dshnc — settings", "c-dshnc — 设置"));
   g_ui.win = win;
   g_status = NULL;
 
@@ -1830,175 +1984,220 @@ static void build_ui() {
   int y;
 
   /* ── Идентификация ── */
-  Fl_Group *t_id = new Fl_Group(10, 34, W - 20, 450, "Идентификация");
+  Fl_Group *t_id = new Fl_Group(10, 34, W - 20, 450, T("Идентификация", "Identity", "标识"));
   y = 44;
-  label(LX, y, LW, "Имя");
+  label(LX, y, LW, T("Имя", "Name", "名称"));
   g_ui.name = new Fl_Input(FX, y, 330, 26);
   y += 32;
-  label(LX, y, LW, "Алиасы");
+  label(LX, y, LW, T("Алиасы", "Aliases", "别名"));
   g_ui.aliases = new Fl_Multiline_Input(FX, y, 330, 62);
-  hint(FX, y + 64, 330, 18, "по одному в строке или через запятую");
+  hint(FX, y + 64, 330, 18, T("по одному в строке или через запятую", "one per line or comma separated", "每行一个或逗号分隔"));
   y += 84;
-  label(LX, y, LW, "Сервер");
+  label(LX, y, LW, T("Сервер", "Server", "服务器"));
   g_ui.server = new Fl_Input(FX, y, 440, 26);
   y += 32;
-  label(LX, y, LW, "Токен (пусто = не менять)");
+  label(LX, y, LW, T("Токен (пусто = не менять)", "Token (empty = keep)", "令牌（留空 = 不变）"));
   g_ui.token = new Fl_Secret_Input(FX, y, 330, 26);
   g_ui.token_state = new Fl_Output(FX + 340, y, 100, 26);
   g_ui.token_state->deactivate();
   y += 32;
   label(LX, y, LW, "Id");
   g_ui.id = new Fl_Output(FX, y, 330, 26);
-  Fl_Button *ib = new Fl_Button(FX + 340, y, 150, 26, "Сменить ID…");
+  Fl_Button *ib = new Fl_Button(FX + 340, y, 150, 26, T("Сменить ID…", "Change ID…", "更改 ID…"));
   ib->callback(cb_change_id);
   hint(FX, y + 36, 590, 98,
-       "Сервер принимает ссылку с токеном:\n"
-       "  ?token=…, #token=… или https://ТОКЕН@@host\n"
-       "Токен переедет в поле «Токен», адрес очистится.\n"
-       "Токен: пусто = не менять; справа его статус.\n"
-       "Алиасы: по одному в строке или через запятую.");
+       T("Сервер принимает ссылку с токеном:\n"
+         "  ?token=…, #token=… или https://ТОКЕН@@host\n"
+         "Токен переедет в поле «Токен», адрес очистится.\n"
+         "Токен: пусто = не менять; справа его статус.\n"
+         "Алиасы: по одному в строке или через запятую.",
+         "The server field accepts a link with a token:\n"
+         "  ?token=…, #token=… or https://TOKEN@@host\n"
+         "The token moves to the Token field, the address is cleaned.\n"
+         "Token: empty = keep; its status is shown on the right.\n"
+         "Aliases: one per line or comma separated.",
+         "服务器可粘贴带令牌的链接：\n"
+         "  ?token=…, #token=… 或 https://TOKEN@@host\n"
+         "令牌会移入“令牌”字段，地址会清理。\n"
+         "令牌：留空 = 不变；右侧显示状态。\n"
+         "别名：每行一个或逗号分隔。"));
   t_id->end();
 
   /* ── Доступы ── */
-  Fl_Group *t_acc = new Fl_Group(10, 34, W - 20, 450, "Доступы");
+  Fl_Group *t_acc = new Fl_Group(10, 34, W - 20, 450, T("Доступы", "Access", "权限"));
   y = 48;
-  label(LX, y, LW, "Обычный режим работы");
+  label(LX, y, LW, T("Обычный режим работы", "Default mode", "默认模式"));
   g_ui.basec = new Fl_Choice(FX, y, 200, 26);
-  for (const char *m : kModeLabels) g_ui.basec->add(m);
+  g_ui.basec->add(T("только чтение", "read only", "只读"));
+  g_ui.basec->add(T("чтение и запись", "read and write", "读写"));
+  g_ui.basec->add(T("полный доступ", "full access", "完全访问"));
   y += 34;
-  label(LX, y, LW, "Возможно повышать до");
+  label(LX, y, LW, T("Возможно повышать до", "Can escalate up to", "最高可提升到"));
   g_ui.maxc = new Fl_Choice(FX, y, 200, 26);
-  for (const char *m : kModeLabels) g_ui.maxc->add(m);
+  g_ui.maxc->add(T("только чтение", "read only", "只读"));
+  g_ui.maxc->add(T("чтение и запись", "read and write", "读写"));
+  g_ui.maxc->add(T("полный доступ", "full access", "完全访问"));
   y += 34;
-  label(LX, y, LW, "Диалог повышения уровня доступа");
+  label(LX, y, LW, T("Диалог повышения уровня доступа", "Approval dialog mode", "批准提升方式"));
   g_ui.approver = new Fl_Choice(FX, y, 220, 26);
-  for (const char *m : kApproverLabels) g_ui.approver->add(m);
+  g_ui.approver->add(T("нет", "none", "无"));
+  g_ui.approver->add(T("локально", "local", "本地"));
+  g_ui.approver->add(T("через DSH", "via DSH", "通过 DSH"));
+  g_ui.approver->add(T("на другом узле", "on another node", "在其他节点"));
   y += 34;
-  label(LX, y, LW, "Узел для диалога (id)");
+  label(LX, y, LW, T("Узел для диалога (id)", "Dialog node (id)", "对话框所在节点 (id)"));
   g_ui.approver_node = new Fl_Input(FX, y, 100, 26);
   hint(FX, y + 40, 590, 70,
-       "«Обычный режим работы» — в каком режиме команды запускаются по умолчанию.\n"
-       "«Возможно повышать до» — потолок, выше которого разрешения не выдаются.\n"
-       "«Диалог повышения» — где спрашивать человека: локально, через DSH или на другом узле.");
+       T("«Обычный режим работы» — в каком режиме команды запускаются по умолчанию.\n"
+         "«Возможно повышать до» — потолок, выше которого разрешения не выдаются.\n"
+         "«Диалог повышения» — где спрашивать человека: локально, через DSH или на другом узле.",
+         "Default mode — the mode commands start in.\n"
+         "Can escalate up to — the ceiling; wider access is never granted above it.\n"
+         "Approval dialog mode — where to ask the human: locally, via DSH or on another node.",
+         "默认模式——命令默认以何种模式运行。\n"
+         "最高可提升到——上限，超过此级别的权限不会被授予。\n"
+         "批准提升方式——在哪里询问人：本地、通过 DSH 或在其他节点。"));
   t_acc->end();
 
   /* ── Рабочие каталоги ── */
-  Fl_Group *t_dirs = new Fl_Group(10, 34, W - 20, 450, "Рабочие каталоги");
+  Fl_Group *t_dirs = new Fl_Group(10, 34, W - 20, 450, T("Рабочие каталоги", "Working dirs", "工作目录"));
   y = 48;
-  label(LX, y, LW, "Рабочий каталог");
+  label(LX, y, LW, T("Рабочий каталог", "Working directory", "工作目录"));
   g_ui.workdir = new Fl_Input(FX, y, 440, 26);
   Fl_Button *bw = new Fl_Button(FX + 450, y, 30, 26, "…");
   bw->callback(cb_browse_workdir);
   y += 38;
-  label(LX, y, LW, "Доступные каталоги");
+  label(LX, y, LW, T("Доступные каталоги", "Allowed directories", "允许的目录"));
   g_ui.roots = new RootsBrowser(FX, y, 440, 180);
-  Fl_Button *ra = new Fl_Button(FX + 450, y, 115, 28, "Добавить…");
+  Fl_Button *ra = new Fl_Button(FX + 450, y, 115, 28, T("Добавить…", "Add…", "添加…"));
   ra->callback(cb_add_root);
-  Fl_Button *rr = new Fl_Button(FX + 450, y + 34, 115, 28, "Удалить");
+  Fl_Button *rr = new Fl_Button(FX + 450, y + 34, 115, 28, T("Удалить", "Remove", "删除"));
   rr->callback(cb_remove_root);
   hint(FX, y + 192, 590, 44,
-       "Каталоги можно перетаскивать мышью в список; в rw-режиме запись разрешена\n"
-       "в эти каталоги и в рабочий каталог.");
+       T("Каталоги можно перетаскивать мышью в список; в rw-режиме запись разрешена\n"
+         "в эти каталоги и в рабочий каталог.",
+         "Directories can be dragged into the list; in rw mode writing is allowed\n"
+         "into these directories and the working directory.",
+         "可将目录拖入列表；在 rw 模式下允许写入\n"
+         "这些目录以及工作目录。"));
   t_dirs->end();
 
   /* ── Автозапуск ── */
-  Fl_Group *t_auto = new Fl_Group(10, 34, W - 20, 450, "Автозапуск");
+  Fl_Group *t_auto = new Fl_Group(10, 34, W - 20, 450, T("Автозапуск", "Autostart", "自启动"));
   y = 48;
-  g_ui.autostart = new Fl_Check_Button(FX, y, 380, 28, "Запускать c-dshnc при входе в систему");
+  g_ui.autostart = new Fl_Check_Button(FX, y, 380, 28, T("Запускать c-dshnc при входе в систему", "Start c-dshnc at login", "登录时启动 c-dshnc"));
   g_ui.autostart->callback(cb_autostart);
   y += 34;
-  label(LX, y, LW, "Способ");
+  label(LX, y, LW, T("Способ", "Method", "方式"));
   g_ui.autostart_kind = new Fl_Choice(FX, y, 300, 26);
   for (int i = 0; i < autostart_count(); i++) g_ui.autostart_kind->add(autostart_label(i));
   g_ui.autostart_kind->callback(cb_autostart_kind);
   y += 34;
-  label(LX, y, LW, "Сейчас");
+  label(LX, y, LW, T("Сейчас", "Current", "当前"));
   g_ui.autostart_info = new Fl_Output(FX, y, 560, 26);
   y += 34;
   hint(FX, y, 590, 56,
-       "Linux: systemd --user, systemd (system) или XDG autostart для KDE/GNOME\n"
-       "(один файл ~/.config/autostart/c-dshnc.desktop, отличие в OnlyShowIn).\n"
-       "macOS: LaunchAgent. Windows: HKCU Run. Переключатель применяется сразу.");
+       T("Linux: systemd --user, systemd (system) или XDG autostart для KDE/GNOME\n"
+         "(один файл ~/.config/autostart/c-dshnc.desktop, отличие в OnlyShowIn).\n"
+         "macOS: LaunchAgent. Windows: HKCU Run. Переключатель применяется сразу.",
+         "Linux: systemd --user, systemd (system) or XDG autostart for KDE/GNOME\n"
+         "(one file ~/.config/autostart/c-dshnc.desktop, differs in OnlyShowIn).\n"
+         "macOS: LaunchAgent. Windows: HKCU Run. The switch applies immediately.",
+         "Linux：systemd --user、systemd (system) 或 KDE/GNOME 的 XDG 自启动\n"
+         "（同一个文件 ~/.config/autostart/c-dshnc.desktop，区别在 OnlyShowIn）。\n"
+         "macOS：LaunchAgent。Windows：HKCU Run。开关立即生效。"));
   t_auto->end();
 
   /* ── Диалог подтверждения ── */
-  Fl_Group *t_appr = new Fl_Group(10, 34, W - 20, 450, "Диалог подтверждения");
+  Fl_Group *t_appr = new Fl_Group(10, 34, W - 20, 450, T("Диалог подтверждения", "Approval dialog", "批准对话框"));
   y = 48;
-  label(LX, y, LW, "Режим");
+  label(LX, y, LW, T("Режим", "Mode", "方式"));
   g_ui.approval_mode = new Fl_Choice(FX, y, 330, 26);
-  g_ui.approval_mode->add("встроенный (по умолчанию)");
-  g_ui.approval_mode->add("внешняя команда");
-  g_ui.approval_mode->add("нет (не спрашивать)");
+  g_ui.approval_mode->add(T("встроенный (по умолчанию)", "built-in (default)", "内置（默认）"));
+  g_ui.approval_mode->add(T("внешняя команда", "external command", "外部命令"));
+  g_ui.approval_mode->add(T("нет (не спрашивать)", "none (do not ask)", "无（不询问）"));
   g_ui.approval_mode->callback(cb_approval_mode);
   y += 36;
-  g_ui.ext_lbl = label(LX, y, LW, "Внешняя команда");
+  g_ui.ext_lbl = label(LX, y, LW, T("Внешняя команда", "External command", "外部命令"));
   g_ui.ext_cmd = new Fl_Input(FX, y, 400, 26);
   g_ui.ext_presets = new Fl_Choice(FX + 405, y, 175, 26);
-  g_ui.ext_presets->add("примеры команд…");
-  g_ui.ext_presets->add("zenity — вопрос (%s)");
-  g_ui.ext_presets->add("zenity — текст (stdin)");
-  g_ui.ext_presets->add("kdialog — вопрос (%s)");
-  g_ui.ext_presets->add("kdialog — текст (stdin)");
+  g_ui.ext_presets->add(T("примеры команд…", "command examples…", "命令示例…"));
+  g_ui.ext_presets->add(T("zenity — вопрос (%s)", "zenity — question (%s)", "zenity — 提问 (%s)"));
+  g_ui.ext_presets->add(T("zenity — текст (stdin)", "zenity — text (stdin)", "zenity — 文本 (stdin)"));
+  g_ui.ext_presets->add(T("kdialog — вопрос (%s)", "kdialog — question (%s)", "kdialog — 提问 (%s)"));
+  g_ui.ext_presets->add(T("kdialog — текст (stdin)", "kdialog — text (stdin)", "kdialog — 文本 (stdin)"));
   g_ui.ext_presets->callback(cb_ext_preset);
   y += 34;
-  label(LX, y, LW, "TTL вопроса, сек");
+  label(LX, y, LW, T("TTL вопроса, сек", "Question TTL, s", "问题有效期，秒"));
   g_ui.ttl = new Fl_Input(FX, y, 100, 26);
   y += 40;
-  Fl_Button *demo = new Fl_Button(FX, y, 180, 30, "Проверить диалог");
+  Fl_Button *demo = new Fl_Button(FX, y, 180, 30, T("Проверить диалог", "Test dialog", "测试对话框"));
   demo->callback(cb_test_dialog);
   hint(FX, y + 40, 590, 80,
-       "Встроенный: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
-       "Внешняя: команда запускается с примером запроса (справа — примеры для zenity/kdialog).\n"
-       "Возврат: 0 — разрешено, 1 — отказ/таймаут. Кнопка проверяет выбранный режим.");
+       T("Встроенный: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
+         "Внешняя: команда запускается с примером запроса (справа — примеры для zenity/kdialog).\n"
+         "Возврат: 0 — разрешено, 1 — отказ/таймаут. Кнопка проверяет выбранный режим.",
+         "Built-in: the daemon runs c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
+         "External: the command runs with a sample request (examples for zenity/kdialog on the right).\n"
+         "Exit: 0 = allow, 1 = deny/timeout. The button tests the selected mode.",
+         "内置：守护进程运行 c-dshnc gui --approve（ask.local.tool.command: builtin）。\n"
+         "外部：命令以示例请求运行（右侧是 zenity/kdialog 示例）。\n"
+         "返回：0 = 允许，1 = 拒绝/超时。按钮测试当前选择的方式。"));
   t_appr->end();
 
   /* ── Сохранённые подтверждения ── */
-  Fl_Group *t_saved = new Fl_Group(10, 34, W - 20, 450, "Подтверждения");
+  Fl_Group *t_saved = new Fl_Group(10, 34, W - 20, 450, T("Подтверждения", "Approvals", "批准"));
   y = 48;
   hint(FX, y, 590, 64,
-       "Автоподтверждение без диалога — только для встроенного диалога.\n"
-       "Строка «session» разрешает всю сессию; «session#turn» — только этот ход.\n"
-       "При «Отклонить» галочки не сохраняются.");
+       T("Автоподтверждение без диалога — только для встроенного диалога.\n"
+         "Строка «session» разрешает всю сессию; «session#turn» — только этот ход.\n"
+         "При «Отклонить» галочки не сохраняются.",
+         "Auto-approval without a dialog — only for the built-in dialog.\n"
+         "A line “session” allows the whole session; “session#turn” — only that turn.\n"
+         "Checkboxes are not saved when you press Deny.",
+         "无对话框自动批准——仅适用于内置对话框。\n"
+         "“session” 表示允许整个会话；“session#turn” 仅允许该回合。\n"
+         "点击“拒绝”时不会保存勾选项。"));
   y += 70;
-  label(LX, y, LW, "Файл");
+  label(LX, y, LW, T("Файл", "File", "文件"));
   g_ui.approvals_path_out = new Fl_Output(FX, y, 560, 26);
   g_ui.approvals_path_out->deactivate();
   y += 34;
-  label(LX, y, LW, "Записи");
+  label(LX, y, LW, T("Записи", "Entries", "条目"));
   g_ui.approvals = new Fl_Hold_Browser(FX, y, 430, 200);
-  Fl_Button *ap_rm = new Fl_Button(FX + 440, y, 130, 28, "Удалить");
+  Fl_Button *ap_rm = new Fl_Button(FX + 440, y, 130, 28, T("Удалить", "Remove", "删除"));
   ap_rm->callback(cb_approvals_remove);
-  Fl_Button *ap_ref = new Fl_Button(FX + 440, y + 34, 130, 28, "Обновить");
+  Fl_Button *ap_ref = new Fl_Button(FX + 440, y + 34, 130, 28, T("Обновить", "Refresh", "刷新"));
   ap_ref->callback(cb_approvals_refresh);
-  Fl_Button *ap_clr = new Fl_Button(FX + 440, y + 68, 130, 28, "Очистить всё");
+  Fl_Button *ap_clr = new Fl_Button(FX + 440, y + 68, 130, 28, T("Очистить всё", "Clear all", "全部清空"));
   ap_clr->callback(cb_approvals_clear);
   t_saved->end();
 
   /* ── Прочее ── */
-  Fl_Group *t_misc = new Fl_Group(10, 34, W - 20, 450, "Прочее");
+  Fl_Group *t_misc = new Fl_Group(10, 34, W - 20, 450, T("Прочее", "Misc", "其他"));
   y = 48;
-  label(LX, y, LW, "Размер арены, байт");
+  label(LX, y, LW, T("Размер арены, байт", "Arena size, bytes", "内存池大小，字节"));
   g_ui.arena_bytes = new Fl_Input(FX, y, 120, 26);
   y += 34;
-  label(LX, y, LW, "Файл арены (arenaFile)");
+  label(LX, y, LW, T("Файл арены (arenaFile)", "Arena file (arenaFile)", "内存池文件 (arenaFile)"));
   g_ui.arena_file = new Fl_Input(FX, y, 440, 26);
   Fl_Button *af = new Fl_Button(FX + 450, y, 30, 26, "…");
   af->callback(cb_browse_arena);
   y += 34;
-  label(LX, y, LW, "Команд одновременно");
+  label(LX, y, LW, T("Команд одновременно", "Concurrent commands", "并发命令数"));
   g_ui.max_conc = new Fl_Spinner(FX, y, 100, 26);
   g_ui.max_conc->minimum(3);
   g_ui.max_conc->maximum(50);
   g_ui.max_conc->step(1);
   g_ui.max_conc->value(5);
   y += 34;
-  label(LX, y, LW, "Интервал ping, сек");
+  label(LX, y, LW, T("Интервал ping, сек", "Ping interval, s", "Ping 间隔，秒"));
   g_ui.ping = new Fl_Input(FX, y, 80, 26);
   y += 34;
-  label(LX, y, LW, "Растяжение ping, раз");
+  label(LX, y, LW, T("Растяжение ping, раз", "Ping stretch factor", "Ping 拉伸倍数"));
   g_ui.ping_factor = new Fl_Input(FX, y, 80, 26);
   y += 34;
-  label(LX, y, LW, "SIGINT / SIGTERM, сек");
+  label(LX, y, LW, T("SIGINT / SIGTERM, сек", "SIGINT / SIGTERM, s", "SIGINT / SIGTERM，秒"));
   g_ui.sig_int = new Fl_Input(FX, y, 70, 26);
   g_ui.sig_term = new Fl_Input(FX + 78, y, 70, 26);
   t_misc->end();
@@ -2012,16 +2211,16 @@ static void build_ui() {
   g_ui.log_view->buffer(g_ui.log_buf);
   g_ui.log_view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  g_ui.save = new Fl_Button(10, 588, 110, 30, "Сохранить");
+  g_ui.save = new Fl_Button(10, 588, 110, 30, T("Сохранить", "Save", "保存"));
   g_ui.save->callback(cb_save);
-  g_ui.save_restart = new Fl_Button(125, 588, 220, 30, "Сохранить и перезапустить");
+  g_ui.save_restart = new Fl_Button(125, 588, 220, 30, T("Сохранить и перезапустить", "Save and restart", "保存并重启"));
   g_ui.save_restart->callback(cb_save_restart);
-  g_ui.reload_btn = new Fl_Button(350, 588, 110, 30, "Перечитать");
+  g_ui.reload_btn = new Fl_Button(350, 588, 110, 30, T("Перечитать", "Reload", "重新读取"));
   g_ui.reload_btn->callback(cb_reload);
   g_ui.busy = new Fl_Box(470, 588, 290, 30, "");
   g_ui.busy->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
   g_ui.busy->hide();
-  g_ui.exit_btn = new Fl_Button(W - 120, 588, 110, 30, "Выход");
+  g_ui.exit_btn = new Fl_Button(W - 120, 588, 110, 30, T("Выход", "Exit", "退出"));
   g_ui.exit_btn->callback(cb_exit);
 
   win->end();
@@ -2042,16 +2241,20 @@ static int approve_mode() {
 int main(int argc, char **argv) {
   curl_global_init(CURL_GLOBAL_DEFAULT);
   bool approve = false;
+  const char *lang_arg = NULL;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--approve") == 0) approve = true;
     else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) g_config_file = argv[++i];
     else if (strcmp(argv[i], "--home") == 0 && i + 1 < argc) g_home = argv[++i];
+    else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) lang_arg = argv[++i];
     else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
       printf("c-dshnc-gui — FLTK settings and approve dialog for c-dshnc\n"
-             "usage: c-dshnc-gui [--config FILE] [--home DIR] [--approve]\n");
+             "usage: c-dshnc-gui [--config FILE] [--home DIR] [--lang ru|en|zh] [--approve]\n");
       return 0;
     }
   }
+  detect_lang(lang_arg);
+  apply_ui_font();
   char err[512] = "";
   if (config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                   g_config_file.empty() ? NULL : g_config_file.c_str(), err, sizeof(err)) != 0) {
@@ -2068,7 +2271,7 @@ int main(int argc, char **argv) {
 #endif
   build_ui();
   fill_settings();
-  gui_log("c-dshnc-gui " CDSHNC_VERSION " запущен");
+  gui_log(string("c-dshnc-gui " CDSHNC_VERSION " ") + T("запущен", "started", "已启动"));
   refresh_status_label();
   Fl::add_timeout(2.0, status_timer, NULL);
   int rc = Fl::run();
