@@ -420,18 +420,21 @@ static bool ctl_request(const char *method, const char *path, const string &body
   return rc == CURLE_OK;
 }
 
+static string g_status_text;
+
 static bool refresh_status_raw() {
   string answer, err;
   long st = 0;
   if (!ctl_request("GET", "/api/status", "", &st, answer, err) || st != 200) {
-    g_status->value("демон: не запущен (control API недоступен)");
+    g_status_text = "демон не запущен (control API недоступен)";
+    if (g_status) g_status->value(g_status_text.c_str());
     return false;
   }
   arena_t a;
-  if (!arena_init_plain(&a, 65536)) { g_status->value("демон: ответ получен"); return false; }
+  if (!arena_init_plain(&a, 65536)) { g_status_text = "демон: ответ получен"; if (g_status) g_status->value(g_status_text.c_str()); return false; }
   const char *perr = NULL;
   jval_t *v = json_parse(&a, answer.c_str(), &perr);
-  if (!v) { arena_destroy(&a); g_status->value("демон: не разобран ответ"); return false; }
+  if (!v) { arena_destroy(&a); g_status_text = "демон: не разобран ответ"; if (g_status) g_status->value(g_status_text.c_str()); return false; }
   const char *ver = json_str(json_obj_get(v, "version"), "?");
   int pid = json_num(json_obj_get(v, "pid"), 0);
   const char *srv = json_str(json_obj_get(v, "server"), "-");
@@ -443,7 +446,8 @@ static bool refresh_status_raw() {
                   online ? "online" : (announced ? "websocket offline" : "не подключён"));
   if (node) s += sfmt(" · node=%d", node);
   s += sfmt(" · epoch=%d", epoch);
-  g_status->value(s.c_str());
+  g_status_text = s;
+  if (g_status) g_status->value(g_status_text.c_str());
   arena_destroy(&a);
   return true;
 }
@@ -506,7 +510,9 @@ struct Ui {
   Fl_Input *sig_int = NULL, *sig_term = NULL;
   Fl_Choice *approval_mode = NULL;
   Fl_Box *ext_lbl = NULL;
-  Fl_Input *ext_cmd = NULL, *ttl = NULL;
+  Fl_Input *ext_cmd = NULL;
+  Fl_Choice *ext_presets = NULL;
+  Fl_Input *ttl = NULL;
   Fl_Check_Button *autostart = NULL;
   Fl_Choice *autostart_kind = NULL;
   Fl_Output *autostart_info = NULL;
@@ -552,8 +558,7 @@ static int g_daemon_up = -1;
 static bool refresh_status_label() {
   bool up = refresh_status_raw();
   if (up != (g_daemon_up == 1)) {
-    gui_log(up ? (g_status ? g_status->value() : string("демон запущен"))
-               : string("демон не запущен (control API недоступен)"));
+    gui_log(g_status_text.empty() ? string(up ? "демон запущен" : "демон не запущен") : g_status_text);
   }
   g_daemon_up = up ? 1 : 0;
   if (g_ui.save_restart) {
@@ -1084,12 +1089,31 @@ static void update_token_state() {
   if (g_ui.token_state) g_ui.token_state->value(g_cfg.token[0] ? "сохранён" : "отсутствует");
 }
 
+static const char *kExtPresetCmds[] = {
+  NULL,
+  "zenity --question --width=500 --title=dsh-nodes --text=\"%s\"",
+  "zenity --text-info --width=600 --height=300 --title=dsh-nodes",
+  "kdialog --title dsh-nodes --yesno \"%s\"",
+  "kdialog --title dsh-nodes --textbox /dev/stdin 600 300",
+};
+
 static void update_approval_visibility() {
   if (!g_ui.approval_mode) return;
   bool ext = g_ui.approval_mode->value() == 1;
   if (g_ui.ext_lbl) { if (ext) g_ui.ext_lbl->show(); else g_ui.ext_lbl->hide(); }
   if (g_ui.ext_cmd) { if (ext) g_ui.ext_cmd->show(); else g_ui.ext_cmd->hide(); }
+  if (g_ui.ext_presets) { if (ext) g_ui.ext_presets->show(); else g_ui.ext_presets->hide(); }
   if (g_ui.win) g_ui.win->redraw();
+}
+
+static void cb_ext_preset(Fl_Widget *, void *) {
+  int v = g_ui.ext_presets ? g_ui.ext_presets->value() : 0;
+  if (!g_ui.ext_cmd) return;
+  if (v >= 1 && v < (int)(sizeof(kExtPresetCmds) / sizeof(kExtPresetCmds[0])) && kExtPresetCmds[v]) {
+    g_ui.ext_cmd->value(kExtPresetCmds[v]);
+    gui_log(string("пример команды подставлен: ") + g_ui.ext_presets->text(v));
+  }
+  if (g_ui.ext_presets) g_ui.ext_presets->value(0);
 }
 
 static void fill_settings() {
@@ -1131,6 +1155,7 @@ static void fill_settings() {
   }
   g_ui.approval_mode->value(amode);
   g_ui.ext_cmd->value((!is_builtin && g_cfg.approval_command[0]) ? g_cfg.approval_command : "");
+  if (g_ui.ext_presets) g_ui.ext_presets->value(0);
   update_approval_visibility();
   g_ui.ttl->value(sfmt("%d", g_cfg.approval_ttl_seconds).c_str());
   update_autostart_label(true);
@@ -1581,17 +1606,12 @@ static void cb_new_token_dummy(Fl_Widget *, void *) {}
 static Fl_Button *g_token_btn = NULL;
 
 static void build_ui() {
-  int W = 900, H = 660;
+  int W = 900, H = 630;
   Fl_Window *win = new Fl_Window(W, H, "c-dshnc — настройки");
   g_ui.win = win;
+  g_status = NULL;
 
-  g_status = new Fl_Output(10, 8, W - 110, 26);
-  g_status->value("демон: проверяю…");
-  Fl_Button *top_refresh = new Fl_Button(W - 95, 8, 85, 26, "Обновить");
-  top_refresh->callback(cb_refresh);
-  g_ui.refresh_top = top_refresh;
-
-  Fl_Tabs *tabs = new Fl_Tabs(10, 40, W - 20, 474);
+  Fl_Tabs *tabs = new Fl_Tabs(10, 10, W - 20, 474);
   g_ui.tabs = tabs;
 
   auto label = [](int x, int y, int w, const char *t) {
@@ -1608,8 +1628,8 @@ static void build_ui() {
   int y;
 
   /* ── Идентификация ── */
-  Fl_Group *t_id = new Fl_Group(10, 64, W - 20, 450, "Идентификация");
-  y = 74;
+  Fl_Group *t_id = new Fl_Group(10, 34, W - 20, 450, "Идентификация");
+  y = 44;
   label(LX, y, LW, "Имя");
   g_ui.name = new Fl_Input(FX, y, 330, 26);
   y += 32;
@@ -1638,8 +1658,8 @@ static void build_ui() {
   t_id->end();
 
   /* ── Доступы ── */
-  Fl_Group *t_acc = new Fl_Group(10, 64, W - 20, 450, "Доступы");
-  y = 78;
+  Fl_Group *t_acc = new Fl_Group(10, 34, W - 20, 450, "Доступы");
+  y = 48;
   label(LX, y, LW, "Обычный режим работы");
   g_ui.basec = new Fl_Choice(FX, y, 200, 26);
   for (const char *m : kModeLabels) g_ui.basec->add(m);
@@ -1661,8 +1681,8 @@ static void build_ui() {
   t_acc->end();
 
   /* ── Рабочие каталоги ── */
-  Fl_Group *t_dirs = new Fl_Group(10, 64, W - 20, 450, "Рабочие каталоги");
-  y = 78;
+  Fl_Group *t_dirs = new Fl_Group(10, 34, W - 20, 450, "Рабочие каталоги");
+  y = 48;
   label(LX, y, LW, "Рабочий каталог");
   g_ui.workdir = new Fl_Input(FX, y, 440, 26);
   Fl_Button *bw = new Fl_Button(FX + 450, y, 30, 26, "…");
@@ -1680,8 +1700,8 @@ static void build_ui() {
   t_dirs->end();
 
   /* ── Автозапуск ── */
-  Fl_Group *t_auto = new Fl_Group(10, 64, W - 20, 450, "Автозапуск");
-  y = 78;
+  Fl_Group *t_auto = new Fl_Group(10, 34, W - 20, 450, "Автозапуск");
+  y = 48;
   g_ui.autostart = new Fl_Check_Button(FX, y, 380, 28, "Запускать c-dshnc при входе в систему");
   g_ui.autostart->callback(cb_autostart);
   y += 34;
@@ -1700,8 +1720,8 @@ static void build_ui() {
   t_auto->end();
 
   /* ── Диалог подтверждения ── */
-  Fl_Group *t_appr = new Fl_Group(10, 64, W - 20, 450, "Диалог подтверждения");
-  y = 78;
+  Fl_Group *t_appr = new Fl_Group(10, 34, W - 20, 450, "Диалог подтверждения");
+  y = 48;
   label(LX, y, LW, "Режим");
   g_ui.approval_mode = new Fl_Choice(FX, y, 330, 26);
   g_ui.approval_mode->add("встроенный (по умолчанию)");
@@ -1710,7 +1730,14 @@ static void build_ui() {
   g_ui.approval_mode->callback(cb_approval_mode);
   y += 36;
   g_ui.ext_lbl = label(LX, y, LW, "Внешняя команда");
-  g_ui.ext_cmd = new Fl_Input(FX, y, 480, 26);
+  g_ui.ext_cmd = new Fl_Input(FX, y, 400, 26);
+  g_ui.ext_presets = new Fl_Choice(FX + 405, y, 175, 26);
+  g_ui.ext_presets->add("примеры команд…");
+  g_ui.ext_presets->add("zenity — вопрос (%s)");
+  g_ui.ext_presets->add("zenity — текст (stdin)");
+  g_ui.ext_presets->add("kdialog — вопрос (%s)");
+  g_ui.ext_presets->add("kdialog — текст (stdin)");
+  g_ui.ext_presets->callback(cb_ext_preset);
   y += 34;
   label(LX, y, LW, "TTL вопроса, сек");
   g_ui.ttl = new Fl_Input(FX, y, 100, 26);
@@ -1719,13 +1746,13 @@ static void build_ui() {
   demo->callback(cb_test_dialog);
   hint(FX, y + 40, 590, 80,
        "Встроенный: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
-       "Внешняя: команда запускается с примером запроса, поле показывается только для неё.\n"
+       "Внешняя: команда запускается с примером запроса (справа — примеры для zenity/kdialog).\n"
        "Возврат: 0 — разрешено, 1 — отказ/таймаут. Кнопка проверяет выбранный режим.");
   t_appr->end();
 
   /* ── Прочее ── */
-  Fl_Group *t_misc = new Fl_Group(10, 64, W - 20, 450, "Прочее");
-  y = 78;
+  Fl_Group *t_misc = new Fl_Group(10, 34, W - 20, 450, "Прочее");
+  y = 48;
   label(LX, y, LW, "Размер арены, байт");
   g_ui.arena_bytes = new Fl_Input(FX, y, 120, 26);
   y += 34;
@@ -1756,21 +1783,21 @@ static void build_ui() {
 
   /* ── the GUI log: four lines, outside all tabs ── */
   g_ui.log_buf = new Fl_Text_Buffer();
-  g_ui.log_view = new Fl_Text_Display(10, 522, W - 20, 84);
+  g_ui.log_view = new Fl_Text_Display(10, 492, W - 20, 84);
   g_ui.log_view->box(FL_DOWN_BOX);
   g_ui.log_view->buffer(g_ui.log_buf);
   g_ui.log_view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  g_ui.save = new Fl_Button(10, 618, 110, 30, "Сохранить");
+  g_ui.save = new Fl_Button(10, 588, 110, 30, "Сохранить");
   g_ui.save->callback(cb_save);
-  g_ui.save_restart = new Fl_Button(125, 618, 220, 30, "Сохранить и перезапустить");
+  g_ui.save_restart = new Fl_Button(125, 588, 220, 30, "Сохранить и перезапустить");
   g_ui.save_restart->callback(cb_save_restart);
-  g_ui.reload_btn = new Fl_Button(350, 618, 110, 30, "Перечитать");
+  g_ui.reload_btn = new Fl_Button(350, 588, 110, 30, "Перечитать");
   g_ui.reload_btn->callback(cb_reload);
-  g_ui.busy = new Fl_Box(470, 618, 290, 30, "");
+  g_ui.busy = new Fl_Box(470, 588, 290, 30, "");
   g_ui.busy->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
   g_ui.busy->hide();
-  g_ui.exit_btn = new Fl_Button(W - 120, 618, 110, 30, "Выход");
+  g_ui.exit_btn = new Fl_Button(W - 120, 588, 110, 30, "Выход");
   g_ui.exit_btn->callback(cb_exit);
 
   win->end();
