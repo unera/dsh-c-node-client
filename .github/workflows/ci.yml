@@ -57,17 +57,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkg-config
-            mingw-w64-x86_64-libuv
-            mingw-w64-x86_64-libyaml
-            mingw-w64-x86_64-curl
-            mingw-w64-x86_64-fltk1.3
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkg-config
+            mingw-w64-ucrt-x86_64-libuv
+            mingw-w64-ucrt-x86_64-libyaml
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-fltk1.3
             git
       - name: build static libyaml
         shell: msys2 {0}
@@ -93,7 +93,7 @@ jobs:
           cp build/c-dshnc.exe dist/
           if [ -f build/c-dshnc-gui.exe ]; then
             cp build/c-dshnc-gui.exe dist/
-            ldd build/c-dshnc-gui.exe | awk '/=> \/mingw64\/bin\//{print $3}' | sort -u | while read -r f; do cp "$f" dist/; done
+            ldd build/c-dshnc-gui.exe | awk '/=> \/ucrt64\/bin\//{print $3}' | sort -u | while read -r f; do cp "$f" dist/; done
           fi
           ls -l dist/
       - name: nsis installer
