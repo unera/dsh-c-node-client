@@ -453,6 +453,14 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
       jb_puts(&body, ",\"name\":");
       jb_json_str(&body, node_name);
     }
+    if (cfg.alias_count > 0) {
+      jb_puts(&body, ",\"aliases\":[");
+      for (int i = 0; i < cfg.alias_count; i++) {
+        if (i) jb_puts(&body, ",");
+        jb_json_str(&body, cfg.aliases[i]);
+      }
+      jb_puts(&body, "]");
+    }
     jb_puts(&body, ",\"clientVersion\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"c-dshnc\"}");
     snprintf(url, sizeof(url), "%s/v1/pair", base);
     resp_t r;
@@ -497,6 +505,14 @@ int connect_cmd(const char *target, const char *name, char *err, size_t errsz) {
     if (node_name) {
       jb_puts(&body, ",\"name\":");
       jb_json_str(&body, node_name);
+    }
+    if (cfg.alias_count > 0) {
+      jb_puts(&body, ",\"aliases\":[");
+      for (int i = 0; i < cfg.alias_count; i++) {
+        if (i) jb_puts(&body, ",");
+        jb_json_str(&body, cfg.aliases[i]);
+      }
+      jb_puts(&body, "]");
     }
     jb_puts(&body, ",\"clientVersion\":\"c-dshnc-" CDSHNC_VERSION "\",\"platform\":\"c-dshnc\"}");
     snprintf(url, sizeof(url), "%s/v1/enroll", base);

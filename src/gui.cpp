@@ -24,6 +24,8 @@
 #include <FL/Fl_Multiline_Input.H>
 #include <FL/Fl_Output.H>
 #include <FL/Fl_Secret_Input.H>
+#include <FL/Fl_Multiline_Input.H>
+#include <FL/Fl_Spinner.H>
 #include <FL/Fl_Text_Buffer.H>
 #include <FL/Fl_Text_Display.H>
 #include <FL/fl_ask.H>
@@ -32,6 +34,7 @@
 extern "C" {
 #include "arena.h"
 #include "config.h"
+#include "connect.h"
 #include "json.h"
 }
 
@@ -273,6 +276,101 @@ static void yaml_set_roots(vector<string> &lines, const vector<string> &roots) {
        lines.insert(lines.begin() + (long)at, block.begin(), block.end());
 }
 
+static void yaml_set_aliases(vector<string> &lines, const vector<string> &aliases) {
+  if (aliases.empty()) {
+    yaml_set_scalar(lines, "aliases", "[]");
+    return;
+  }
+  size_t at = (size_t)-1;
+  for (size_t i = 0; i < lines.size(); i++) {
+    if (key_line(lines[i], 0, "aliases")) { at = i; break; }
+  }
+  size_t end = at;
+  if (at != (size_t)-1) {
+    end = at + 1;
+    while (end < lines.size()) {
+      const string &l = lines[end];
+      if (l.empty()) { end++; continue; }
+      size_t lead = 0;
+      while (lead < l.size() && l[lead] == ' ') lead++;
+      if (lead > 0 && l[lead] == '-') { end++; continue; }
+      break;
+    }
+  }
+  vector<string> block;
+  block.push_back("aliases:");
+  for (const string &a : aliases) block.push_back("  - " + yaml_quote(a));
+  if (at == (size_t)-1) lines.insert(lines.end(), block.begin(), block.end());
+  else lines.erase(lines.begin() + (long)at, lines.begin() + (long)end),
+       lines.insert(lines.begin() + (long)at, block.begin(), block.end());
+}
+
+static string percent_decode(const string &s);
+
+static string trim_copy(const string &s) {
+  size_t a = 0, b = s.size();
+  while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) a++;
+  while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) b--;
+  return s.substr(a, b - a);
+}
+
+/* A server field may carry a token inside the URL: ?token=..., #token=...,
+   or userinfo (https://TOKEN@host/path).  Extract both and normalise the
+   server address (no trailing slash, no /pair or /enroll suffix). */
+static void extract_server_token(const string &raw, string &server, string &token) {
+  server.clear();
+  token.clear();
+  string rest = trim_copy(raw);
+  if (rest.empty()) return;
+  size_t hash = rest.find('#');
+  if (hash != string::npos) {
+    string frag = rest.substr(hash + 1);
+    rest = rest.substr(0, hash);
+    if (frag.rfind("token=", 0) == 0) token = percent_decode(frag.substr(6));
+  }
+  size_t q = rest.find('?');
+  if (q != string::npos) {
+    string query = rest.substr(q + 1);
+    rest = rest.substr(0, q);
+    size_t pos = 0;
+    while (pos <= query.size()) {
+      size_t amp = query.find('&', pos);
+      string kv = query.substr(pos, amp == string::npos ? string::npos : amp - pos);
+      size_t eq = kv.find('=');
+      string k = eq == string::npos ? kv : kv.substr(0, eq);
+      string v = eq == string::npos ? "" : kv.substr(eq + 1);
+      if (k == "token" || k == "access_token" || k == "t" || k == "node_token") {
+        if (token.empty()) token = percent_decode(v);
+      }
+      if (amp == string::npos) break;
+      pos = amp + 1;
+    }
+  }
+  size_t sch = rest.find("://");
+  size_t host_start = sch == string::npos ? 0 : sch + 3;
+  size_t slash = rest.find('/', host_start);
+  string authority = slash == string::npos ? rest.substr(host_start)
+                                           : rest.substr(host_start, slash - host_start);
+  size_t at = authority.rfind('@');
+  if (at != string::npos) {
+    string userinfo = authority.substr(0, at);
+    string host = authority.substr(at + 1);
+    if (token.empty() && !userinfo.empty()) {
+      size_t colon = userinfo.find(':');
+      token = percent_decode(colon == string::npos ? userinfo : userinfo.substr(colon + 1));
+    }
+    rest = rest.substr(0, host_start) + host + (slash == string::npos ? "" : rest.substr(slash));
+  }
+  while (rest.size() > 1 && rest.back() == '/') rest.pop_back();
+  if (rest.size() > 5 && rest.compare(rest.size() - 5, 5, "/pair") == 0) {
+    rest.resize(rest.size() - 5);
+  } else if (rest.size() > 7 && rest.compare(rest.size() - 7, 7, "/enroll") == 0) {
+    rest.resize(rest.size() - 7);
+  }
+  while (rest.size() > 1 && rest.back() == '/') rest.pop_back();
+  server = rest;
+}
+
 /* ── control API through libcurl ─────────────────────────────────────── */
 
 static size_t curl_write_cb(char *ptr, size_t size, size_t nmemb, void *ud) {
@@ -393,13 +491,18 @@ static string g_root_edit_msg;
 
 struct Ui {
   Fl_Window *win = NULL;
+  Fl_Tabs *tabs = NULL;
   Fl_Input *name = NULL, *workdir = NULL, *arena_file = NULL;
-  Fl_Output *server = NULL, *id = NULL;
-  Fl_Input *aliases = NULL;
+  Fl_Input *server = NULL;
+  Fl_Output *id = NULL;
+  Fl_Multiline_Input *aliases = NULL;
+  Fl_Secret_Input *token = NULL;
+  Fl_Output *token_state = NULL;
   Fl_Hold_Browser *roots = NULL;
   Fl_Choice *maxc = NULL, *basec = NULL, *approver = NULL;
   Fl_Input *approver_node = NULL;
-  Fl_Input *arena_bytes = NULL, *max_conc = NULL, *ping = NULL, *ping_factor = NULL;
+  Fl_Input *arena_bytes = NULL, *ping = NULL, *ping_factor = NULL;
+  Fl_Spinner *max_conc = NULL;
   Fl_Input *sig_int = NULL, *sig_term = NULL;
   Fl_Choice *approval_mode = NULL;
   Fl_Box *ext_lbl = NULL;
@@ -407,10 +510,17 @@ struct Ui {
   Fl_Check_Button *autostart = NULL;
   Fl_Choice *autostart_kind = NULL;
   Fl_Output *autostart_info = NULL;
+  Fl_Button *save = NULL;
   Fl_Button *save_restart = NULL;
+  Fl_Button *reload_btn = NULL;
   Fl_Button *exit_btn = NULL;
+  Fl_Button *refresh_top = NULL;
+  Fl_Box *busy = NULL;
   Fl_Text_Buffer *log_buf = NULL;
   Fl_Text_Display *log_view = NULL;
+  bool busy_on = false;
+  int busy_frames = 0;
+  string busy_text;
   vector<string> roots_model;
 } g_ui;
 
@@ -451,6 +561,55 @@ static bool refresh_status_label() {
     else g_ui.save_restart->deactivate();
   }
   return up;
+}
+
+/* ── busy indicator: disable the form and spin while something long runs ── */
+
+static const char *kBusySpin = "|/-\\";
+
+static void busy_tick(void *) {
+  if (!g_ui.busy_on || !g_ui.busy) return;
+  g_ui.busy_frames++;
+  string s = sfmt("%s %c", g_ui.busy_text.c_str(), kBusySpin[g_ui.busy_frames % 4]);
+  g_ui.busy->copy_label(s.c_str());
+  Fl::repeat_timeout(0.12, busy_tick, NULL);
+}
+
+static void start_busy(const string &text) {
+  if (g_ui.busy_on) return;
+  g_ui.busy_on = true;
+  g_ui.busy_text = text;
+  g_ui.busy_frames = 0;
+  if (g_ui.tabs) g_ui.tabs->deactivate();
+  if (g_ui.save) g_ui.save->deactivate();
+  if (g_ui.save_restart) g_ui.save_restart->deactivate();
+  if (g_ui.reload_btn) g_ui.reload_btn->deactivate();
+  if (g_ui.exit_btn) g_ui.exit_btn->deactivate();
+  if (g_ui.refresh_top) g_ui.refresh_top->deactivate();
+  if (g_ui.busy) {
+    g_ui.busy->copy_label((text + " |").c_str());
+    g_ui.busy->show();
+  }
+  Fl::add_timeout(0.12, busy_tick, NULL);
+  Fl::check();
+}
+
+static void stop_busy() {
+  if (!g_ui.busy_on) return;
+  g_ui.busy_on = false;
+  g_ui.busy_text.clear();
+  if (g_ui.busy) g_ui.busy->hide();
+  if (g_ui.tabs) g_ui.tabs->activate();
+  if (g_ui.save) g_ui.save->activate();
+  if (g_ui.reload_btn) g_ui.reload_btn->activate();
+  if (g_ui.exit_btn) g_ui.exit_btn->activate();
+  if (g_ui.refresh_top) g_ui.refresh_top->activate();
+  if (g_ui.save_restart) {
+    if (g_daemon_up == 1) g_ui.save_restart->activate();
+    else g_ui.save_restart->deactivate();
+  }
+  Fl::flush();
+  if (g_ui.win) g_ui.win->redraw();
 }
 
 /* ── roots browser with drag-and-drop ────────────────────────────────── */
@@ -516,6 +675,13 @@ static bool run_quiet(const string &cmd) {
   return system((cmd + " >/dev/null 2>&1").c_str()) == 0;
 }
 
+/* systemctl may hang on a dead bus: never let the GUI wait without a limit. */
+static bool run_quiet_t(const string &cmd) {
+  static int has_timeout = -1;
+  if (has_timeout < 0) has_timeout = run_quiet("command -v timeout") ? 1 : 0;
+  return run_quiet(has_timeout ? "timeout 2 " + cmd : cmd);
+}
+
 static bool file_exists(const string &p) {
   struct stat st;
   return stat(p.c_str(), &st) == 0;
@@ -553,22 +719,34 @@ static string systemd_unit_text() {
          "WantedBy=default.target\n";
 }
 
-static int autostart_count() { return 3; }
+static string xdg_desktop_path() {
+  return home_dir() + "/.config/autostart/c-dshnc.desktop";
+}
+
+static int autostart_count() { return 4; }
 static const char *autostart_label(int i) {
-  static const char *labels[] = { "systemd --user", "systemd (system)", "XDG autostart (GNOME/KDE)" };
-  return labels[i >= 0 && i < 3 ? i : 0];
+  static const char *labels[] = { "systemd --user", "systemd (system)", "XDG (KDE)", "XDG (GNOME)" };
+  return labels[i >= 0 && i < 4 ? i : 0];
 }
 
 static string autostart_kind_info(int i) {
   if (i == 1) return "systemd (system) · /etc/systemd/system/c-dshnc.service";
-  if (i == 2) return "XDG autostart · " + home_dir() + "/.config/autostart/c-dshnc.desktop";
+  if (i == 2) return "XDG autostart (KDE) · " + xdg_desktop_path();
+  if (i == 3) return "XDG autostart (GNOME) · " + xdg_desktop_path();
   return "systemd --user · " + home_dir() + "/.config/systemd/user/" + linux_user_unit_name();
 }
 
 static bool autostart_kind_enabled(int i) {
-  if (i == 0) return run_quiet("systemctl --user is-enabled " + linux_user_unit_name());
-  if (i == 1) return run_quiet("systemctl is-enabled c-dshnc.service");
-  if (i == 2) return file_exists(home_dir() + "/.config/autostart/c-dshnc.desktop");
+  if (i == 0) return run_quiet_t("systemctl --user is-enabled " + linux_user_unit_name());
+  if (i == 1) return run_quiet_t("systemctl is-enabled c-dshnc.service");
+  if (i == 2 || i == 3) {
+    string text;
+    if (!read_file(xdg_desktop_path(), text)) return false;
+    bool kde = text.find("OnlyShowIn=KDE;") != string::npos;
+    bool gnome = text.find("OnlyShowIn=GNOME;") != string::npos;
+    if (i == 2) return kde || (!kde && !gnome);
+    return gnome;
+  }
   return false;
 }
 
@@ -585,10 +763,10 @@ static bool autostart_kind_apply(int i, bool enable, string &err) {
           return false;
         }
       }
-      if (!run_quiet("systemctl --user daemon-reload")) { err = "systemctl --user daemon-reload не сработал"; return false; }
-      if (!run_quiet("systemctl --user enable " + unit)) { err = "systemctl --user enable не сработал"; return false; }
+      if (!run_quiet_t("systemctl --user daemon-reload")) { err = "systemctl --user daemon-reload не сработал"; return false; }
+      if (!run_quiet_t("systemctl --user enable " + unit)) { err = "systemctl --user enable не сработал"; return false; }
     } else {
-      if (!run_quiet("systemctl --user disable " + unit)) { err = "systemctl --user disable не сработал"; return false; }
+      if (!run_quiet_t("systemctl --user disable " + unit)) { err = "systemctl --user disable не сработал"; return false; }
     }
     return true;
   }
@@ -616,18 +794,19 @@ static bool autostart_kind_apply(int i, bool enable, string &err) {
     }
     return true;
   }
-  if (i == 2) {
-    string dir = home_dir() + "/.config/autostart";
-    string path = dir + "/c-dshnc.desktop";
+  if (i == 2 || i == 3) {
+    string path = xdg_desktop_path();
     if (enable) {
+      string dir = path.substr(0, path.find_last_of('/'));
       mkdirs(dir);
+      const char *desktop = (i == 2) ? "KDE" : "GNOME";
       string text = "[Desktop Entry]\n"
                     "Type=Application\n"
                     "Name=c-dshnc\n"
                     "Comment=dsh-nodes node client\n"
                     "Exec=" + node_bin_path() + "\n"
                     "Terminal=false\n"
-                    "X-GNOME-Autostart-enabled=true\n";
+                    "OnlyShowIn=" + desktop + ";\n";
       if (!write_file_mode(path, text, 0600)) { err = "не удалось записать " + path; return false; }
     } else {
       remove(path.c_str());
@@ -717,6 +896,30 @@ static void update_autostart_label(bool initial) {
     string info = autostart_kind_info(sel) + " · " + (active >= 0 ? "включён" : "выключен");
     g_ui.autostart_info->value(info.c_str());
   }
+}
+
+/* Turn off all other methods and set the selected one; safe to run in a child
+   process (no FLTK calls here). */
+static bool apply_autostart_sync(bool want, int sel, string &err) {
+  if (want) {
+    for (int i = 0; i < autostart_count(); i++) {
+      if (i == sel) continue;
+      if (autostart_kind_enabled(i)) {
+        string ignored;
+        autostart_kind_apply(i, false, ignored);
+      }
+    }
+    if (!autostart_kind_enabled(sel)) return autostart_kind_apply(sel, true, err);
+    return true;
+  }
+  bool ok = true;
+  for (int i = 0; i < autostart_count(); i++) {
+    if (autostart_kind_enabled(i)) {
+      string e;
+      if (!autostart_kind_apply(i, false, e)) { ok = false; err = e; }
+    }
+  }
+  return ok;
 }
 
 /* ── approval dialog ─────────────────────────────────────────────────── */
@@ -877,6 +1080,10 @@ static const char *choice_value(Fl_Choice *c, const char **vals, int count) {
   return vals[v];
 }
 
+static void update_token_state() {
+  if (g_ui.token_state) g_ui.token_state->value(g_cfg.token[0] ? "сохранён" : "отсутствует");
+}
+
 static void update_approval_visibility() {
   if (!g_ui.approval_mode) return;
   bool ext = g_ui.approval_mode->value() == 1;
@@ -887,12 +1094,18 @@ static void update_approval_visibility() {
 
 static void fill_settings() {
   g_ui.name->value(g_cfg.name);
-  g_ui.server->value(g_cfg.server[0] ? g_cfg.server : "(не задан)");
+  g_ui.server->value(g_cfg.server);
   g_ui.id->value(g_cfg.id[0] ? g_cfg.id : "(не задан)");
   if (g_ui.aliases) {
-    g_ui.aliases->value("пока не поддерживается");
-    g_ui.aliases->deactivate();
+    string joined;
+    for (int i = 0; i < g_cfg.alias_count; i++) {
+      if (i) joined += "\n";
+      joined += g_cfg.aliases[i];
+    }
+    g_ui.aliases->value(joined.c_str());
   }
+  if (g_ui.token) g_ui.token->value("");
+  update_token_state();
   g_ui.workdir->value(g_cfg.workdir);
   g_ui.roots_model.clear();
   for (int i = 0; i < g_cfg.root_count; i++) g_ui.roots_model.push_back(g_cfg.roots[i]);
@@ -903,7 +1116,7 @@ static void fill_settings() {
   g_ui.approver_node->value(g_cfg.approver_node_id ? sfmt("%ld", g_cfg.approver_node_id).c_str() : "");
   g_ui.arena_bytes->value(sfmt("%d", g_cfg.arena_bytes).c_str());
   g_ui.arena_file->value(g_cfg.arena_file);
-  g_ui.max_conc->value(sfmt("%d", g_cfg.max_concurrent).c_str());
+  g_ui.max_conc->value(g_cfg.max_concurrent);
   g_ui.ping->value(sfmt("%d", g_cfg.ping_interval).c_str());
   g_ui.ping_factor->value(sfmt("%d", g_cfg.max_ping_interval_factor).c_str());
   g_ui.sig_int->value(sfmt("%g", g_cfg.sigint_timeout).c_str());
@@ -935,7 +1148,45 @@ static bool save_settings() {
     return false;
   }
 
+  string raw_srv = g_ui.server->value() ? g_ui.server->value() : "";
+  string srv, embedded;
+  extract_server_token(raw_srv, srv, embedded);
+  string raw_tok = g_ui.token && g_ui.token->value() ? g_ui.token->value() : "";
+  string tok = trim_copy(raw_tok);
+  bool token_from_link = false;
+  if (tok.find("://") != string::npos) {
+    string srv2, tok2;
+    extract_server_token(tok, srv2, tok2);
+    if (!srv2.empty()) srv = srv2;
+    tok = tok2;
+    token_from_link = true;
+  }
+  if (tok.empty() && !embedded.empty()) { tok = embedded; token_from_link = true; }
+  if (srv.empty()) {
+    gui_log("ошибка: сервер не задан");
+    return false;
+  }
+  bool server_changed = strcmp(srv.c_str(), g_cfg.server) != 0;
+
+  vector<string> aliases;
+  string al = g_ui.aliases && g_ui.aliases->value() ? g_ui.aliases->value() : "";
+  size_t apos = 0;
+  while (apos <= al.size()) {
+    size_t nl = al.find('\n', apos);
+    string line = al.substr(apos, nl == string::npos ? string::npos : nl - apos);
+    apos = nl == string::npos ? al.size() + 1 : nl + 1;
+    size_t cpos = 0;
+    while (cpos <= line.size()) {
+      size_t cm = line.find(',', cpos);
+      string part = trim_copy(line.substr(cpos, cm == string::npos ? string::npos : cm - cpos));
+      cpos = cm == string::npos ? line.size() + 1 : cm + 1;
+      if (!part.empty() && aliases.size() < CDSHNC_MAX_ALIASES) aliases.push_back(part);
+    }
+  }
+
+  yaml_set_scalar(lines, "server", yaml_quote(srv));
   yaml_set_scalar(lines, "name", yaml_quote(g_ui.name->value()));
+  yaml_set_aliases(lines, aliases);
   yaml_set_scalar(lines, "workdir", yaml_quote(g_ui.workdir->value()));
   yaml_set_roots(lines, g_ui.roots_model);
   yaml_set_scalar(lines, "max", yaml_quote(choice_value(g_ui.maxc, kModeVals, 3)));
@@ -943,7 +1194,7 @@ static bool save_settings() {
   yaml_set_scalar(lines, "approver", yaml_quote(choice_value(g_ui.approver, kApproverVals, 4)));
   const char *an = g_ui.approver_node->value();
   if (an && *an) yaml_set_scalar(lines, "approverNodeId", an);
-  yaml_set_scalar(lines, "maxConcurrent", g_ui.max_conc->value());
+  yaml_set_scalar(lines, "maxConcurrent", sfmt("%d", (int)g_ui.max_conc->value()));
   yaml_set_scalar(lines, "arenaBytes", g_ui.arena_bytes->value());
   if (g_ui.arena_file->value()[0]) yaml_set_scalar(lines, "arenaFile", yaml_quote(g_ui.arena_file->value()));
   yaml_set_scalar(lines, "pingInterval", g_ui.ping->value());
@@ -974,11 +1225,24 @@ static bool save_settings() {
     gui_log("не удалось записать config.yaml");
     return false;
   }
+  if (!tok.empty()) {
+    string cerr;
+    if (!write_credentials_token(srv, tok, cerr)) {
+      gui_log("не удалось сохранить токен: " + cerr);
+      return false;
+    }
+  }
   char err[512] = "";
   if (config_load(&g_cfg, g_home.empty() ? NULL : g_home.c_str(),
                   g_config_file.empty() ? NULL : g_config_file.c_str(), err, sizeof(err)) != 0) {
     gui_log(sfmt("конфиг сохранён, но не читается: %s", err));
     return false;
+  }
+  fill_settings();
+  if (!tok.empty()) {
+    gui_log(token_from_link ? "токен извлечён из ссылки и сохранён" : "токен сохранён");
+  } else if (server_changed) {
+    gui_log("сервер изменён, токен для него не задан — демон начнёт подключение/enrollment");
   }
   return true;
 }
@@ -1117,32 +1381,80 @@ static void cb_change_id(Fl_Widget *, void *) {
   set_msg("сгенерирован новый ID; выполните c-dshnc connect и перезапуск");
 }
 
-static void cb_autostart(Fl_Widget *, void *) {
-  bool want = g_ui.autostart->value() != 0;
-  int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
-  string err;
-  bool ok = true;
-  if (want) {
-    for (int i = 0; i < autostart_count(); i++) {
-      if (i == sel) continue;
-      if (autostart_kind_enabled(i)) {
-        string ignored;
-        autostart_kind_apply(i, false, ignored);
-      }
-    }
-    if (!autostart_kind_enabled(sel)) ok = autostart_kind_apply(sel, true, err);
-  } else {
-    for (int i = 0; i < autostart_count(); i++) {
-      if (autostart_kind_enabled(i)) {
-        string e;
-        if (!autostart_kind_apply(i, false, e)) { ok = false; err = e; }
-      }
-    }
+#ifndef _WIN32
+static pid_t g_as_pid = 0;
+static int g_as_fd = -1;
+static bool g_as_want = false;
+static int g_as_sel = 0;
+
+static void autostart_wait(void *) {
+  if (g_as_pid <= 0) return;
+  int st = 0;
+  pid_t r = waitpid(g_as_pid, &st, WNOHANG);
+  if (r == 0) { Fl::repeat_timeout(0.15, autostart_wait, NULL); return; }
+  char buf[1024];
+  memset(buf, 0, sizeof(buf));
+  if (g_as_fd >= 0) {
+    ssize_t n = read(g_as_fd, buf, sizeof(buf) - 1);
+    if (n > 0) buf[n] = '\0';
+    close(g_as_fd);
+    g_as_fd = -1;
   }
-  if (!ok) gui_log("автозапуск: " + err);
-  else gui_log(want ? string("автозапуск включён: ") + autostart_label(sel)
-                    : string("автозапуск выключен"));
+  g_as_pid = 0;
+  stop_busy();
+  if (r < 0) {
+    gui_log("автозапуск: ошибка ожидания");
+  } else if (WIFEXITED(st) && WEXITSTATUS(st) == 0 && buf[0] == 'O') {
+    gui_log(g_as_want ? string("автозапуск включён: ") + autostart_label(g_as_sel)
+                      : string("автозапуск выключен"));
+  } else if (buf[0] == 'E' && buf[1] == ':') {
+    gui_log(string("автозапуск: ") + (buf + 2));
+  } else {
+    gui_log("автозапуск: не удалось применить");
+  }
   update_autostart_label(false);
+}
+#endif
+
+static void cb_autostart(Fl_Widget *, void *) {
+  if (g_ui.busy_on) return;
+  bool want = g_ui.autostart && g_ui.autostart->value() != 0;
+  int sel = g_ui.autostart_kind ? g_ui.autostart_kind->value() : 0;
+#ifdef _WIN32
+  start_busy("применяю автозапуск");
+  string err;
+  bool ok = apply_autostart_sync(want, sel, err);
+  stop_busy();
+  if (!ok) gui_log("автозапуск: " + err);
+  else gui_log(want ? string("автозапуск включён: ") + autostart_label(sel) : "автозапуск выключен");
+  update_autostart_label(false);
+#else
+  int fds[2];
+  if (pipe(fds) != 0) { gui_log("автозапуск: не удалось создать pipe"); return; }
+  pid_t pid = fork();
+  if (pid == 0) {
+    close(fds[0]);
+    string err;
+    bool ok = apply_autostart_sync(want, sel, err);
+    string msg = ok ? string("O") : (string("E:") + (err.empty() ? "ошибка" : err));
+    ssize_t w = write(fds[1], msg.data(), msg.size());
+    (void)w;
+    close(fds[1]);
+    _exit(ok ? 0 : 1);
+  }
+  if (pid < 0) {
+    close(fds[0]); close(fds[1]);
+    gui_log("автозапуск: не удалось запустить операцию");
+    return;
+  }
+  close(fds[1]);
+  g_as_pid = pid;
+  g_as_fd = fds[0];
+  g_as_want = want;
+  g_as_sel = sel;
+  start_busy("применяю автозапуск");
+  Fl::add_timeout(0.15, autostart_wait, NULL);
+#endif
 }
 
 static void cb_autostart_kind(Fl_Widget *, void *) {
@@ -1277,13 +1589,19 @@ static void build_ui() {
   g_status->value("демон: проверяю…");
   Fl_Button *top_refresh = new Fl_Button(W - 95, 8, 85, 26, "Обновить");
   top_refresh->callback(cb_refresh);
+  g_ui.refresh_top = top_refresh;
 
   Fl_Tabs *tabs = new Fl_Tabs(10, 40, W - 20, 474);
+  g_ui.tabs = tabs;
 
-  /* Right-aligned labels sit right next to their fields. */
   auto label = [](int x, int y, int w, const char *t) {
     Fl_Box *b = new Fl_Box(x, y, w, 26, t);
     b->align(FL_ALIGN_RIGHT | FL_ALIGN_INSIDE);
+    return b;
+  };
+  auto hint = [](int x, int y, int w, int h, const char *t) {
+    Fl_Box *b = new Fl_Box(x, y, w, h, t);
+    b->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
     return b;
   };
   const int LX = 10, LW = 270, FX = 285;
@@ -1291,24 +1609,32 @@ static void build_ui() {
 
   /* ── Идентификация ── */
   Fl_Group *t_id = new Fl_Group(10, 64, W - 20, 450, "Идентификация");
-  y = 78;
-  label(LX, y, LW, "имя");
+  y = 74;
+  label(LX, y, LW, "Имя");
   g_ui.name = new Fl_Input(FX, y, 330, 26);
-  y += 34;
-  label(LX, y, LW, "сервер");
-  g_ui.server = new Fl_Output(FX, y, 330, 26);
-  Fl_Button *tb = new Fl_Button(FX + 340, y, 150, 26, "Заменить токен…");
-  tb->callback(cb_token);
-  y += 34;
-  label(LX, y, LW, "id");
+  y += 32;
+  label(LX, y, LW, "Алиасы");
+  g_ui.aliases = new Fl_Multiline_Input(FX, y, 330, 62);
+  hint(FX, y + 64, 330, 18, "по одному в строке или через запятую");
+  y += 84;
+  label(LX, y, LW, "Сервер");
+  g_ui.server = new Fl_Input(FX, y, 440, 26);
+  y += 32;
+  label(LX, y, LW, "Токен (пусто = не менять)");
+  g_ui.token = new Fl_Secret_Input(FX, y, 330, 26);
+  g_ui.token_state = new Fl_Output(FX + 340, y, 100, 26);
+  g_ui.token_state->deactivate();
+  y += 32;
+  label(LX, y, LW, "Id");
   g_ui.id = new Fl_Output(FX, y, 330, 26);
   Fl_Button *ib = new Fl_Button(FX + 340, y, 150, 26, "Сменить ID…");
   ib->callback(cb_change_id);
-  y += 34;
-  label(LX, y, LW, "алиасы");
-  g_ui.aliases = new Fl_Input(FX, y, 330, 26);
-  g_ui.aliases->value("пока не поддерживается");
-  g_ui.aliases->deactivate();
+  hint(FX, y + 36, 590, 98,
+       "Сервер принимает ссылку с токеном:\n"
+       "  ?token=…, #token=… или https://ТОКЕН@@host\n"
+       "Токен переедет в поле «Токен», адрес очистится.\n"
+       "Токен: пусто = не менять; справа его статус.\n"
+       "Алиасы: по одному в строке или через запятую.");
   t_id->end();
 
   /* ── Доступы ── */
@@ -1328,11 +1654,10 @@ static void build_ui() {
   y += 34;
   label(LX, y, LW, "Узел для диалога (id)");
   g_ui.approver_node = new Fl_Input(FX, y, 100, 26);
-  (new Fl_Box(FX, y + 46, 590, 70,
-              "«Обычный режим работы» — в каком режиме команды запускаются по умолчанию.\n"
-              "«Возможно повышать до» — потолок, выше которого разрешения не выдаются.\n"
-              "«Диалог повышения» — где спрашивать человека: на этом узле, через DSH или на другом узле."))
-      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  hint(FX, y + 40, 590, 70,
+       "«Обычный режим работы» — в каком режиме команды запускаются по умолчанию.\n"
+       "«Возможно повышать до» — потолок, выше которого разрешения не выдаются.\n"
+       "«Диалог повышения» — где спрашивать человека: локально, через DSH или на другом узле.");
   t_acc->end();
 
   /* ── Рабочие каталоги ── */
@@ -1349,10 +1674,9 @@ static void build_ui() {
   ra->callback(cb_add_root);
   Fl_Button *rr = new Fl_Button(FX + 450, y + 34, 115, 28, "Удалить");
   rr->callback(cb_remove_root);
-  (new Fl_Box(FX, y + 192, 590, 44,
-              "Каталоги можно перетаскивать мышью в список; в rw-режиме запись разрешена\n"
-              "в эти каталоги и в рабочий каталог."))
-      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  hint(FX, y + 192, 590, 44,
+       "Каталоги можно перетаскивать мышью в список; в rw-режиме запись разрешена\n"
+       "в эти каталоги и в рабочий каталог.");
   t_dirs->end();
 
   /* ── Автозапуск ── */
@@ -1360,20 +1684,19 @@ static void build_ui() {
   y = 78;
   g_ui.autostart = new Fl_Check_Button(FX, y, 380, 28, "Запускать c-dshnc при входе в систему");
   g_ui.autostart->callback(cb_autostart);
-  y += 36;
+  y += 34;
   label(LX, y, LW, "Способ");
-  g_ui.autostart_kind = new Fl_Choice(FX, y, 340, 26);
+  g_ui.autostart_kind = new Fl_Choice(FX, y, 300, 26);
   for (int i = 0; i < autostart_count(); i++) g_ui.autostart_kind->add(autostart_label(i));
   g_ui.autostart_kind->callback(cb_autostart_kind);
   y += 34;
   label(LX, y, LW, "Сейчас");
   g_ui.autostart_info = new Fl_Output(FX, y, 560, 26);
-  (new Fl_Box(FX, y + 46, 600, 90,
-              "Linux: systemd --user (~/.config/systemd/user), systemd system (/etc/systemd/system)\n"
-              "       или XDG autostart (~/.config/autostart/c-dshnc.desktop, GNOME/KDE).\n"
-              "macOS: LaunchAgent (~/Library/LaunchAgents). Windows: HKCU Run.\n"
-              "Переключатель применяется сразу; способ можно менять, не выключая галочку."))
-      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  y += 34;
+  hint(FX, y, 590, 56,
+       "Linux: systemd --user, systemd (system) или XDG autostart для KDE/GNOME\n"
+       "(один файл ~/.config/autostart/c-dshnc.desktop, отличие в OnlyShowIn).\n"
+       "macOS: LaunchAgent. Windows: HKCU Run. Переключатель применяется сразу.");
   t_auto->end();
 
   /* ── Диалог подтверждения ── */
@@ -1387,18 +1710,17 @@ static void build_ui() {
   g_ui.approval_mode->callback(cb_approval_mode);
   y += 36;
   g_ui.ext_lbl = label(LX, y, LW, "Внешняя команда");
-  g_ui.ext_cmd = new Fl_Input(FX, y, 520, 26);
+  g_ui.ext_cmd = new Fl_Input(FX, y, 480, 26);
   y += 34;
   label(LX, y, LW, "TTL вопроса, сек");
   g_ui.ttl = new Fl_Input(FX, y, 100, 26);
   y += 40;
   Fl_Button *demo = new Fl_Button(FX, y, 180, 30, "Проверить диалог");
   demo->callback(cb_test_dialog);
-  (new Fl_Box(FX, y + 46, 590, 90,
-              "Встроенный диалог: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
-              "Внешняя команда запускается с примером запроса (как в демоне); поле показывается только для неё.\n"
-              "Возврат: 0 — разрешено, 1 — отказ/таймаут. «Проверить диалог» работает для выбранного режима."))
-      ->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE | FL_ALIGN_WRAP);
+  hint(FX, y + 40, 590, 80,
+       "Встроенный: демон запускает c-dshnc gui --approve (ask.local.tool.command: builtin).\n"
+       "Внешняя: команда запускается с примером запроса, поле показывается только для неё.\n"
+       "Возврат: 0 — разрешено, 1 — отказ/таймаут. Кнопка проверяет выбранный режим.");
   t_appr->end();
 
   /* ── Прочее ── */
@@ -1413,7 +1735,11 @@ static void build_ui() {
   af->callback(cb_browse_arena);
   y += 34;
   label(LX, y, LW, "Команд одновременно");
-  g_ui.max_conc = new Fl_Input(FX, y, 80, 26);
+  g_ui.max_conc = new Fl_Spinner(FX, y, 100, 26);
+  g_ui.max_conc->minimum(3);
+  g_ui.max_conc->maximum(50);
+  g_ui.max_conc->step(1);
+  g_ui.max_conc->value(5);
   y += 34;
   label(LX, y, LW, "Интервал ping, сек");
   g_ui.ping = new Fl_Input(FX, y, 80, 26);
@@ -1435,12 +1761,15 @@ static void build_ui() {
   g_ui.log_view->buffer(g_ui.log_buf);
   g_ui.log_view->wrap_mode(Fl_Text_Display::WRAP_AT_BOUNDS, 0);
 
-  Fl_Button *save = new Fl_Button(10, 618, 110, 30, "Сохранить");
-  save->callback(cb_save);
+  g_ui.save = new Fl_Button(10, 618, 110, 30, "Сохранить");
+  g_ui.save->callback(cb_save);
   g_ui.save_restart = new Fl_Button(125, 618, 220, 30, "Сохранить и перезапустить");
   g_ui.save_restart->callback(cb_save_restart);
-  Fl_Button *rl = new Fl_Button(350, 618, 110, 30, "Перечитать");
-  rl->callback(cb_reload);
+  g_ui.reload_btn = new Fl_Button(350, 618, 110, 30, "Перечитать");
+  g_ui.reload_btn->callback(cb_reload);
+  g_ui.busy = new Fl_Box(470, 618, 290, 30, "");
+  g_ui.busy->align(FL_ALIGN_LEFT | FL_ALIGN_INSIDE);
+  g_ui.busy->hide();
   g_ui.exit_btn = new Fl_Button(W - 120, 618, 110, 30, "Выход");
   g_ui.exit_btn->callback(cb_exit);
 
@@ -1483,6 +1812,9 @@ int main(int argc, char **argv) {
     curl_global_cleanup();
     return rc;
   }
+#ifndef _WIN32
+  signal(SIGPIPE, SIG_IGN);
+#endif
   build_ui();
   fill_settings();
   gui_log("c-dshnc-gui " CDSHNC_VERSION " запущен");

@@ -75,6 +75,25 @@ static void take_roots(yaml_document_t *doc, const yaml_node_t *map, config_t *c
   }
 }
 
+static void take_aliases(yaml_document_t *doc, const yaml_node_t *map, config_t *cfg) {
+  const yaml_node_t *seq = map_get(doc, map, "aliases");
+  if (!seq) return;
+  if (seq->type == YAML_SCALAR_NODE) {
+    if (cfg->alias_count < CDSHNC_MAX_ALIASES) {
+      copy_str(cfg->aliases[cfg->alias_count++], sizeof(cfg->aliases[0]), scalar_of(seq));
+    }
+    return;
+  }
+  if (seq->type != YAML_SEQUENCE_NODE) return;
+  for (yaml_node_item_t *it = seq->data.sequence.items.start; it < seq->data.sequence.items.top; it++) {
+    const yaml_node_t *node = yaml_document_get_node(doc, *it);
+    const char *v = scalar_of(node);
+    if (v && *v && cfg->alias_count < CDSHNC_MAX_ALIASES) {
+      copy_str(cfg->aliases[cfg->alias_count++], sizeof(cfg->aliases[0]), v);
+    }
+  }
+}
+
 static void take_ask(yaml_document_t *doc, const yaml_node_t *root, config_t *cfg) {
   const yaml_node_t *ask = map_get(doc, root, "ask");
   if (!ask || ask->type != YAML_MAPPING_NODE) return;
@@ -153,6 +172,7 @@ static void read_config_file(config_t *cfg, char *err, size_t errsz) {
     cfg->ping_interval = take_int(&doc, root, "pingInterval", cfg->ping_interval);
     cfg->max_ping_interval_factor = take_int(&doc, root, "maxPingIntervalFactor", cfg->max_ping_interval_factor);
     take_roots(&doc, root, cfg);
+    take_aliases(&doc, root, cfg);
     take_signals(&doc, root, cfg);
     take_ask(&doc, root, cfg);
     cfg->approval_ttl_seconds = take_int(&doc, root, "approvalTtlSeconds", cfg->approval_ttl_seconds);

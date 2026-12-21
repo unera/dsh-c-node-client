@@ -14,6 +14,7 @@
 #include <stddef.h>
 
 #define CDSHNC_MAX_ROOTS 16
+#define CDSHNC_MAX_ALIASES 16
 
 typedef struct config {
   char home[512];
@@ -31,6 +32,8 @@ typedef struct config {
   char workdir[1024];
   char roots[CDSHNC_MAX_ROOTS][1024];
   int root_count;
+  char aliases[CDSHNC_MAX_ALIASES][128];
+  int alias_count;
   char max[16];
   char base[16];
   char approver[32];
